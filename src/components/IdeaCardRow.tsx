@@ -20,6 +20,7 @@ interface IdeaCardRowProps {
   allSkills: CreativeSkill[];
   activeTag: string | null;
   isSelected: boolean;
+  isKeyboardFocused?: boolean;
   isBusy: boolean;
   onQuickBranch: (card: IdeaCard) => void;
   onSteeredBranch: (
@@ -51,6 +52,7 @@ export const IdeaCardRow: React.FC<IdeaCardRowProps> = React.memo(({
   allSkills,
   activeTag,
   isSelected,
+  isKeyboardFocused = false,
   isBusy,
   onQuickBranch,
   onSteeredBranch,
@@ -135,6 +137,8 @@ export const IdeaCardRow: React.FC<IdeaCardRowProps> = React.memo(({
     <article
       className={`${compact ? "mb-[6px]" : "mb-[8px]"} flex w-full items-stretch`}
       data-testid="idea-card"
+      data-card-id={card.id}
+      data-kbd-focused={isKeyboardFocused ? "true" : undefined}
     >
       {/* Stepped 90-degree neon pixel circuit connector (only in tree view) */}
       {!isFlatView && (
@@ -148,7 +152,7 @@ export const IdeaCardRow: React.FC<IdeaCardRowProps> = React.memo(({
       <div
         className={`flex min-w-0 flex-1 flex-col ${
           compact ? "px-[10px] py-[7px]" : "px-[12px] py-[9px]"
-        } ${cartridgeClass}`}
+        } ${cartridgeClass} ${isKeyboardFocused ? "px-cartridge-kbd-focus" : ""}`}
       >
         {/* Top Metadata Row */}
         <div className="flex items-center gap-2">

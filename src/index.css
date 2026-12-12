@@ -164,6 +164,30 @@
   box-shadow: 3px 3px 0 0 var(--deck-shadow);
 }
 
+.px-cartridge-kbd-focus {
+  outline: 2px solid var(--deck-cyan);
+  outline-offset: 2px;
+}
+
+@keyframes px-overclock-flash {
+  0% {
+    opacity: 0.92;
+  }
+  100% {
+    opacity: 0;
+  }
+}
+
+.px-overclock-burst {
+  pointer-events: none;
+  background-image:
+    radial-gradient(circle at 22% 28%, rgba(255, 184, 0, 0.35) 0 4px, transparent 5px),
+    radial-gradient(circle at 76% 24%, rgba(0, 240, 255, 0.38) 0 4px, transparent 5px),
+    radial-gradient(circle at 50% 18%, rgba(255, 46, 147, 0.35) 0 5px, transparent 6px),
+    linear-gradient(135deg, rgba(255, 184, 0, 0.16), rgba(0, 240, 255, 0.14), rgba(255, 46, 147, 0.14));
+  animation: px-overclock-flash 750ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
 .px-btn-cyan {
   background-color: var(--deck-cyan-btn-bg);
   border: 2px solid var(--deck-cyan-btn-border);

@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useState } from "react";
+import React, { useId, useMemo, useRef, useState } from "react";
 import type {
   AiProvider,
   DeckTuningConfig,
@@ -7,9 +7,15 @@ import type {
   ThemeMode,
   UiPreferences,
 } from "../types/deck";
+import {
+  type BackupImportMode,
+  type ParsedBackupPayload,
+  summarizeBackup,
+  validateAndParseBackup,
+} from "../utils/backupUtils";
 import { usePWAInstall } from "../hooks/usePWAInstall";
 import { NativeDialog } from "./NativeDialog";
-import { PxSlidersIcon } from "./PixelIcons";
+import { PxImportIcon, PxSlidersIcon } from "./PixelIcons";
 
 interface OptionsDialogProps {
   open: boolean;
@@ -29,6 +35,10 @@ interface OptionsDialogProps {
   onUpdatePrefs: (next: UiPreferences) => void;
   onUpdateTuning: (next: DeckTuningConfig) => void;
   onExportBackupJson: () => void;
+  onImportBackupJson: (
+    payload: ParsedBackupPayload,
+    mode: BackupImportMode
+  ) => void;
 }
 
 const THEMES: Array<{ id: ThemeMode; label: string; desc: string }> = [
@@ -152,11 +162,52 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
   onUpdatePrefs,
   onUpdateTuning,
   onExportBackupJson,
+  onImportBackupJson,
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [modelSearch, setModelSearch] = useState("");
+  const [pendingBackup, setPendingBackup] = useState<ParsedBackupPayload | null>(
+    null
+  );
+  const [backupFileName, setBackupFileName] = useState<string>("");
+  const [backupError, setBackupError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
   const titleId = useId();
   const modelSelectId = useId();
+
+  const pendingSummary = useMemo(
+    () => (pendingBackup ? summarizeBackup(pendingBackup) : null),
+    [pendingBackup]
+  );
+
+  const handleSelectBackupFile = async (
+    e: React.ChangeEvent<HTMLInputElement>
+  ) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    setBackupError(null);
+    try {
+      const text = await file.text();
+      const parsed = validateAndParseBackup(text);
+      setPendingBackup(parsed);
+      setBackupFileName(file.name);
+    } catch (err) {
+      setPendingBackup(null);
+      setBackupFileName("");
+      setBackupError(
+        err instanceof Error ? err.message : "Could not read backup JSON."
+      );
+    }
+  };
+
+  const handleConfirmImport = (mode: BackupImportMode) => {
+    if (!pendingBackup) return;
+    onImportBackupJson(pendingBackup, mode);
+    setPendingBackup(null);
+    setBackupFileName("");
+    setBackupError(null);
+  };
 
   const filteredModels = useMemo(() => {
     const q = modelSearch.trim().toLowerCase();
@@ -525,27 +576,102 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
           </div>
           )}
 
-          {/* Local Data Backup */}
-          <div className="border-t border-[var(--deck-border)] pt-[14px]">
-            <div className="flex items-center justify-between gap-[10px]">
-              <div>
+          {/* Local Data Backup & Restore */}
+          <div className="space-y-[10px] border-t border-[var(--deck-border)] pt-[14px]">
+            <div className="flex flex-wrap items-center justify-between gap-[10px]">
+              <div className="min-w-0 flex-1">
                 <div className="font-mono text-[11px] font-bold text-[var(--deck-text)]">
-                  Local Data Backup
+                  Local Data Backup &amp; Restore
                 </div>
                 <div className="text-[11px] text-[var(--deck-text-muted)]">
                   {directProviderMode
-                    ? "Save or share all sessions & custom skills as JSON (API keys are never included)"
-                    : "Download all sessions & custom skills as JSON"}
+                    ? "Export or merge sessions & custom skills as JSON (API keys are never included)"
+                    : "Download or import sessions & custom skills across desktop and mobile"}
                 </div>
               </div>
-              <button
-                type="button"
-                onClick={onExportBackupJson}
-                className="px-chip-active px-touch-ctrl h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap"
-              >
-                {directProviderMode ? "Save JSON" : "Download JSON"}
-              </button>
+              <div className="flex shrink-0 items-center gap-[6px]">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  onChange={handleSelectBackupFile}
+                  aria-label="Choose NEURAL//DECK JSON backup file"
+                  className="hidden"
+                />
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="px-chip-idle px-touch-ctrl flex h-[32px] cursor-pointer items-center gap-[5px] px-[10px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110"
+                >
+                  <PxImportIcon size={12} color="var(--deck-green)" />
+                  <span>Import JSON</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={onExportBackupJson}
+                  className="px-chip-active px-touch-ctrl h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap"
+                >
+                  {directProviderMode ? "Save JSON" : "Download JSON"}
+                </button>
+              </div>
             </div>
+
+            {backupError && (
+              <div
+                role="alert"
+                className="border border-[var(--deck-crimson)] bg-[var(--deck-crimson-bg)] px-[10px] py-[8px] font-mono text-[11px] text-[var(--deck-crimson)]"
+              >
+                {backupError}
+              </div>
+            )}
+
+            {pendingBackup && pendingSummary && (
+              <div className="space-y-[10px] border border-[var(--deck-cyan)] bg-[var(--deck-panel-alt)] p-[12px]">
+                <div>
+                  <div className="font-mono text-[11px] font-bold text-[var(--deck-cyan)]">
+                    Ready to Import: {backupFileName || "backup.json"}
+                  </div>
+                  <div className="mt-[3px] font-mono text-[11px] text-[var(--deck-text)]">
+                    {pendingSummary.sessionCount}{" "}
+                    {pendingSummary.sessionCount === 1 ? "session" : "sessions"} ·{" "}
+                    {pendingSummary.cardCount}{" "}
+                    {pendingSummary.cardCount === 1 ? "idea" : "ideas"} ·{" "}
+                    {pendingSummary.customSkillCount} custom{" "}
+                    {pendingSummary.customSkillCount === 1 ? "skill" : "skills"}
+                  </div>
+                  <div className="mt-[2px] text-[11px] text-[var(--deck-text-muted)]">
+                    Merge keeps your current sessions and updates matching IDs only if
+                    the backup is newer. API keys are never touched.
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-[6px]">
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmImport("merge")}
+                    className="px-btn-green px-touch-ctrl h-[30px] cursor-pointer px-[12px] font-mono text-[11px] font-bold"
+                  >
+                    Merge (Safe)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleConfirmImport("replace")}
+                    className="px-grave-badge px-touch-ctrl h-[30px] cursor-pointer px-[10px] font-mono text-[11px] font-bold text-[var(--deck-crimson)]"
+                  >
+                    Replace All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPendingBackup(null);
+                      setBackupFileName("");
+                    }}
+                    className="px-chip-idle px-touch-ctrl h-[30px] cursor-pointer px-[10px] font-mono text-[11px] font-bold text-[var(--deck-text-muted)]"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
     </NativeDialog>

@@ -123,3 +123,32 @@ export const PxTargetIcon: React.FC<IconProps> = (props) => (
     d="M5,2H11V4H13V6H14V10H13V12H11V14H5V12H3V10H2V6H3V4H5V2ZM6,4V6H4V10H6V12H10V10H12V6H10V4H6ZM7,7H9V9H7V7Z"
   />
 );
+
+export const PxMicIcon: React.FC<IconProps> = (props) => (
+  <PixelSvg
+    {...props}
+    d="M6,1H10V3H11V8H10V10H6V8H5V3H6V1ZM3,7H5V9H6V11H10V9H11V7H13V10H11V12H9V14H11V15H5V14H7V12H5V10H3V7Z"
+  />
+);
+
+export const PxBoltIcon: React.FC<IconProps> = (props) => (
+  <PixelSvg
+    {...props}
+    d="M8,1H11V3H10V5H9V7H13V9H11V11H9V13H7V15H5V13H6V11H7V9H3V7H5V5H7V3H8V1Z"
+  />
+);
+
+export const PxCommandIcon: React.FC<IconProps> = (props) => (
+  <PixelSvg
+    {...props}
+    d="M2,2H6V6H10V2H14V6H10V10H14V14H10V10H6V14H2V10H6V6H2V2ZM3,3V5H5V3H3ZM11,3V5H13V3H11ZM7,7V9H9V7H7ZM3,11V13H5V11H3ZM11,11V13H13V11H11Z"
+  />
+);
+
+export const PxImportIcon: React.FC<IconProps> = (props) => (
+  <PixelSvg
+    {...props}
+    d="M7,2H9V7H11V9H9V11H7V9H5V7H7V2ZM3,11H5V13H11V11H13V15H3V11Z"
+  />
+);
+

@@ -56,10 +56,13 @@ import {
   sessionToMarkdown,
 } from "./utils/treeUtils";
 import {
+  PxBoltIcon,
   PxBranchIcon,
   PxChipIcon,
+  PxCommandIcon,
   PxExportIcon,
   PxFolderIcon,
+  PxMicIcon,
   PxPlusIcon,
   PxSearchIcon,
   PxSkullIcon,
@@ -73,6 +76,7 @@ import { SkillsSheet } from "./components/SkillsSheet";
 import { WorkstationRail } from "./components/WorkstationRail";
 import { BottomSheetShell } from "./components/BottomSheetShell";
 import { OptionsDialog } from "./components/OptionsDialog";
+import { CommandPaletteDialog } from "./components/CommandPaletteDialog";
 import { PWAInstallButton } from "./components/PWAInstallButton";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import {
@@ -84,6 +88,19 @@ import {
   SessionSwitcherDialog,
   TextPromptDialog,
 } from "./components/DeckDialogs";
+import {
+  type BackupImportMode,
+  type ParsedBackupPayload,
+  mergeBackupData,
+} from "./utils/backupUtils";
+import {
+  CHAOS_GREMLIN_SKILL,
+  advanceKonamiBuffer,
+  loadOverclockUnlocked,
+  playCoolDownTone,
+  playOverclockFanfare,
+  saveOverclockUnlocked,
+} from "./utils/overclock";
 
 /** Filesystem-safe export name (session titles are free text and may contain "/" etc.). */
 function toSafeFileName(base: string, ext: string): string {
@@ -97,6 +114,8 @@ function toSafeFileName(base: string, ext: string): string {
 interface ToastState {
   message: string;
   canUndo?: boolean;
+  actionLabel?: string;
+  onAction?: () => void;
 }
 
 type UndoAction =
@@ -114,11 +133,20 @@ export default function App() {
     return found ? found.id : sessions[0].id;
   });
 
-  const [allSkills, setAllSkills] = useState<CreativeSkill[]>(() =>
+  const [baseSkills, setBaseSkills] = useState<CreativeSkill[]>(() =>
     loadAllSkills()
   );
+  const [overclockActive, setOverclockActive] = useState<boolean>(() =>
+    loadOverclockUnlocked()
+  );
+  const [overclockBurst, setOverclockBurst] = useState(false);
+  const allSkills = useMemo(
+    () =>
+      overclockActive ? [...baseSkills, CHAOS_GREMLIN_SKILL] : baseSkills,
+    [baseSkills, overclockActive]
+  );
   const [activeSkillId, setActiveSkillId] = useState<string>(
-    () => allSkills[0]?.id ?? "skill_diverge_10x"
+    () => loadAllSkills()[0]?.id ?? "skill_diverge_10x"
   );
   const [tuning, setTuning] = useState<DeckTuningConfig>(() =>
     loadTuningConfig()
@@ -197,6 +225,9 @@ export default function App() {
 
   // Dialog & sheet state
   const [optionsOpen, setOptionsOpen] = useState(false);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [focusedCardId, setFocusedCardId] = useState<string | null>(null);
+  const [isDictating, setIsDictating] = useState(false);
   const [skillsSheetState, setSkillsSheetState] = useState<{
     open: boolean;
     targetCard: IdeaCard | null;
@@ -217,35 +248,61 @@ export default function App() {
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
 
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const brandClicksRef = useRef<number[]>([]);
+  const konamiBufferRef = useRef<string[]>([]);
+  const burstTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const undoActionRef = useRef<UndoAction | null>(null);
+
+  const speechSupported = useMemo(() => {
+    if (typeof window === "undefined") return false;
+    const w = window as unknown as {
+      SpeechRecognition?: unknown;
+      webkitSpeechRecognition?: unknown;
+    };
+    return Boolean(w.SpeechRecognition || w.webkitSpeechRecognition);
+  }, []);
 
   useEffect(() => {
     return () => {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (burstTimerRef.current !== null) {
+        window.clearTimeout(burstTimerRef.current);
+      }
       if (oauthPollRef.current !== null) {
         window.clearInterval(oauthPollRef.current);
       }
+      speechRecRef.current?.stop();
     };
   }, []);
 
   const showToast = useCallback(
-    (message: string, undoAction?: UndoAction) => {
+    (
+      message: string,
+      undoAction?: UndoAction,
+      customAction?: { label: string; onAction: () => void; durationMs?: number }
+    ) => {
       undoActionRef.current = undoAction ?? null;
-      setToast({ message, canUndo: Boolean(undoAction) });
+      setToast({
+        message,
+        canUndo: Boolean(undoAction),
+        actionLabel: customAction?.label,
+        onAction: customAction?.onAction,
+      });
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
-      toastTimerRef.current = window.setTimeout(
-        () => {
-          setToast(null);
-          undoActionRef.current = null;
-          toastTimerRef.current = null;
-        },
-        undoAction ? 6000 : 3000
-      );
+      const duration =
+        customAction?.durationMs ?? (undoAction ? 6000 : 3000);
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+        undoActionRef.current = null;
+        toastTimerRef.current = null;
+      }, duration);
     },
     []
   );
@@ -261,9 +318,58 @@ export default function App() {
     return allSkills.find((s) => s.id === activeSkillId) ?? allSkills[0] ?? null;
   }, [allSkills, activeSkillId]);
 
+  const DEFAULT_SEED_HEIGHT = 88;
+  const MIN_SEED_HEIGHT = 64;
+  const SEED_HEIGHT_STORAGE_KEY = "neural_deck_seed_height_v1";
+
+  const clampSeedHeight = useCallback((h: number) => {
+    const maxH =
+      typeof window !== "undefined"
+        ? Math.max(160, Math.min(360, Math.round(window.innerHeight * 0.45)))
+        : 320;
+    return Math.round(Math.max(MIN_SEED_HEIGHT, Math.min(maxH, h)));
+  }, []);
+
   const [seedPromptInput, setSeedPromptInput] = useState<string>(
     () => activeSession?.seedPrompt ?? ""
   );
+  const [seedBoxHeight, setSeedBoxHeight] = useState<number>(() => {
+    try {
+      const saved = Number(localStorage.getItem(SEED_HEIGHT_STORAGE_KEY));
+      if (Number.isFinite(saved) && saved >= MIN_SEED_HEIGHT) {
+        return clampSeedHeight(saved);
+      }
+    } catch {
+      // Ignore storage errors
+    }
+    return DEFAULT_SEED_HEIGHT;
+  });
+  const seedTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const seedDragRef = useRef<{ startY: number; startHeight: number } | null>(
+    null
+  );
+
+  useEffect(() => {
+    if (seedTextareaRef.current) {
+      seedTextareaRef.current.style.setProperty(
+        "--seed-height",
+        `${seedBoxHeight}px`
+      );
+    }
+    try {
+      localStorage.setItem(SEED_HEIGHT_STORAGE_KEY, String(seedBoxHeight));
+    } catch {
+      // Ignore storage errors
+    }
+  }, [seedBoxHeight]);
+
+  useEffect(() => {
+    const handleViewportResize = () => {
+      setSeedBoxHeight((prev) => clampSeedHeight(prev));
+    };
+    window.addEventListener("resize", handleViewportResize);
+    return () => window.removeEventListener("resize", handleViewportResize);
+  }, [clampSeedHeight]);
 
   useEffect(() => {
     setSeedPromptInput(activeSession?.seedPrompt ?? "");
@@ -520,6 +626,196 @@ export default function App() {
         code: "Backup Failed",
         details: err instanceof Error ? err.message : "Could not export backup.",
       });
+    }
+  };
+
+  const handleImportBackupJson = (
+    payload: ParsedBackupPayload,
+    mode: BackupImportMode
+  ) => {
+    const merged = mergeBackupData(
+      sessions,
+      loadCustomSkills(),
+      payload,
+      mode
+    );
+    const sessionsOk = saveSessions(merged.sessions);
+    const skillsOk = saveCustomSkills(merged.customSkills);
+    setStorageFull(!(sessionsOk && skillsOk));
+    setSessions(merged.sessions);
+    setBaseSkills(loadAllSkills());
+
+    if (
+      mode === "replace" ||
+      !merged.sessions.some((s) => s.id === activeSessionId)
+    ) {
+      const nextActive = merged.sessions[0];
+      if (nextActive) {
+        setActiveSessionIdState(nextActive.id);
+        setActiveSessionId(nextActive.id);
+        setSelectedMashupIds([]);
+        setFocusedCardId(null);
+      }
+    }
+
+    if (mode === "replace") {
+      showToast(
+        `Restored ${merged.sessions.length} ${
+          merged.sessions.length === 1 ? "session" : "sessions"
+        } & ${merged.customSkills.length} custom ${
+          merged.customSkills.length === 1 ? "skill" : "skills"
+        }.`
+      );
+    } else {
+      const parts: string[] = [];
+      if (merged.stats.addedSessions > 0)
+        parts.push(`+${merged.stats.addedSessions} new`);
+      if (merged.stats.updatedSessions > 0)
+        parts.push(`${merged.stats.updatedSessions} updated`);
+      if (merged.stats.addedSkills > 0)
+        parts.push(`+${merged.stats.addedSkills} skills`);
+      showToast(
+        parts.length > 0
+          ? `Merged backup (${parts.join(", ")}).`
+          : "Backup already up to date — no newer sessions found."
+      );
+    }
+  };
+
+  /* --- Overclock Easter Egg (Cartridge Blowout) --- */
+
+  const coolDownOverclock = useCallback(() => {
+    setOverclockActive(false);
+    saveOverclockUnlocked(false);
+    playCoolDownTone();
+    setActiveSkillId((curr) =>
+      curr === CHAOS_GREMLIN_SKILL.id
+        ? baseSkills[0]?.id ?? "skill_diverge_10x"
+        : curr
+    );
+    showToast("Deck cooled down. Hardware clock nominal.");
+  }, [baseSkills, showToast]);
+
+  const engageOverclock = useCallback(() => {
+    setOverclockActive(true);
+    saveOverclockUnlocked(true);
+    playOverclockFanfare();
+    setOverclockBurst(true);
+    if (burstTimerRef.current !== null) {
+      window.clearTimeout(burstTimerRef.current);
+    }
+    burstTimerRef.current = window.setTimeout(() => {
+      setOverclockBurst(false);
+      burstTimerRef.current = null;
+    }, 800);
+    showToast(
+      "CARTRIDGE DUST CLEARED // OVERCLOCK ENGAGED — [CHAOS_GREMLIN] UNLOCKED",
+      undefined,
+      {
+        label: "Cool Down",
+        onAction: () => coolDownOverclock(),
+        durationMs: 6500,
+      }
+    );
+  }, [coolDownOverclock, showToast]);
+
+  const handleToggleOverclock = useCallback(() => {
+    if (overclockActive) coolDownOverclock();
+    else engageOverclock();
+  }, [overclockActive, coolDownOverclock, engageOverclock]);
+
+  const handleBrandClick = () => {
+    const now = Date.now();
+    const recent = [...brandClicksRef.current, now].filter(
+      (t) => now - t < 2500
+    );
+    brandClicksRef.current = recent;
+    if (recent.length >= 5) {
+      brandClicksRef.current = [];
+      if (overclockActive) {
+        coolDownOverclock();
+      } else {
+        engageOverclock();
+      }
+    }
+  };
+
+  /* --- Voice-to-Seed Dictation (Web Speech API, feature-detected) --- */
+
+  const handleToggleVoiceDictation = () => {
+    if (isDictating) {
+      speechRecRef.current?.stop();
+      speechRecRef.current = null;
+      setIsDictating(false);
+      return;
+    }
+
+    type SpeechRecCtor = new () => {
+      continuous: boolean;
+      interimResults: boolean;
+      lang: string;
+      onresult: ((ev: {
+        resultIndex: number;
+        results: ArrayLike<{
+          isFinal: boolean;
+          0: { transcript: string };
+        }>;
+      }) => void) | null;
+      onerror: ((ev: { error?: string }) => void) | null;
+      onend: (() => void) | null;
+      start: () => void;
+      stop: () => void;
+    };
+
+    const w = window as unknown as {
+      SpeechRecognition?: SpeechRecCtor;
+      webkitSpeechRecognition?: SpeechRecCtor;
+    };
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!Ctor) {
+      showToast("Voice dictation is not supported in this browser.");
+      return;
+    }
+
+    try {
+      const rec = new Ctor();
+      rec.continuous = true;
+      rec.interimResults = false;
+      rec.lang = navigator.language || "en-US";
+      rec.onresult = (ev) => {
+        let spoken = "";
+        for (let i = ev.resultIndex; i < ev.results.length; i++) {
+          const res = ev.results[i];
+          if (res.isFinal && res[0]?.transcript) {
+            spoken += `${res[0].transcript.trim()} `;
+          }
+        }
+        const chunk = spoken.trim();
+        if (!chunk) return;
+        setSeedPromptInput((prev) => {
+          const next = prev.trim() ? `${prev.trim()} ${chunk}` : chunk;
+          updateActiveSession((s) => ({ ...s, seedPrompt: next }));
+          return next;
+        });
+      };
+      rec.onerror = (ev) => {
+        setIsDictating(false);
+        speechRecRef.current = null;
+        if (ev.error && ev.error !== "aborted" && ev.error !== "no-speech") {
+          showToast("Voice capture paused — check microphone permission.");
+        }
+      };
+      rec.onend = () => {
+        setIsDictating(false);
+        speechRecRef.current = null;
+      };
+      speechRecRef.current = rec;
+      rec.start();
+      setIsDictating(true);
+    } catch {
+      setIsDictating(false);
+      speechRecRef.current = null;
+      showToast("Could not start voice dictation.");
     }
   };
 
@@ -1050,7 +1346,7 @@ export default function App() {
       showToast("Storage full — export a JSON backup before closing.");
       return;
     }
-    setAllSkills(loadAllSkills());
+    setBaseSkills(loadAllSkills());
     showToast(`Forged custom skill [${badge}].`);
   };
 
@@ -1059,7 +1355,7 @@ export default function App() {
     const ok = saveCustomSkills(customs);
     setStorageFull(!ok);
     const updated = loadAllSkills();
-    setAllSkills(updated);
+    setBaseSkills(updated);
     if (activeSkillId === skillId && updated.length > 0) {
       setActiveSkillId(updated[0].id);
     }
@@ -1146,6 +1442,7 @@ export default function App() {
     // Ordered topmost-first: dialogs that can open on top of sheets come earlier.
     closeTopOverlayRef.current = () => {
       if (errorDialog) return close(() => setErrorDialog(null));
+      if (commandPaletteOpen) return close(() => setCommandPaletteOpen(false));
       if (banishTarget) return close(() => setBanishTarget(null));
       if (forgeSkillOpen) return close(() => setForgeSkillOpen(false));
       if (createSessionOpen) return close(() => setCreateSessionOpen(false));
@@ -1161,6 +1458,190 @@ export default function App() {
       return false;
     };
   });
+
+  const scrollCardIntoView = useCallback((cardId: string) => {
+    window.requestAnimationFrame(() => {
+      const container = treeScrollRef.current;
+      if (!container) return;
+      const el = container.querySelector<HTMLElement>(
+        `[data-card-id="${CSS.escape(cardId)}"]`
+      );
+      el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    });
+  }, []);
+
+  const handleJumpToCard = useCallback(
+    (cardId: string) => {
+      setFilterMode("ALL");
+      setSearchQuery("");
+      setActiveTag(null);
+      setFocusedCardId(cardId);
+      scrollCardIntoView(cardId);
+    },
+    [scrollCardIntoView]
+  );
+
+  // Desktop keyboard velocity + Ctrl/Cmd+K Command Deck + Konami Code listener
+  const keyboardHandlersRef = useRef<{
+    hasOpenModal: boolean;
+    visibleCards: IdeaCard[];
+    focusedCardId: string | null;
+    isFlatView: boolean;
+    isAnyAiBusy: boolean;
+    activeSkill: CreativeSkill | null;
+    onQuickBranch: (card: IdeaCard) => void;
+    onToggleStar: (card: IdeaCard) => void;
+    onToggleSplice: (card: IdeaCard) => void;
+    onToggleCollapse: (card: IdeaCard) => void;
+    onEngageOverclock: () => void;
+  }>({
+    hasOpenModal: false,
+    visibleCards: [],
+    focusedCardId: null,
+    isFlatView: false,
+    isAnyAiBusy: false,
+    activeSkill: null,
+    onQuickBranch: () => {},
+    onToggleStar: () => {},
+    onToggleSplice: () => {},
+    onToggleCollapse: () => {},
+    onEngageOverclock: () => {},
+  });
+
+  keyboardHandlersRef.current = {
+    hasOpenModal: Boolean(
+      errorDialog ||
+        commandPaletteOpen ||
+        banishTarget ||
+        forgeSkillOpen ||
+        createSessionOpen ||
+        renameSessionOpen ||
+        sessionSwitcherOpen ||
+        manualComposerState.open ||
+        exportDialogOpen ||
+        skillsSheetState.open ||
+        optionsOpen ||
+        mobileRailOpen
+    ),
+    visibleCards,
+    focusedCardId,
+    isFlatView,
+    isAnyAiBusy,
+    activeSkill,
+    onQuickBranch: (card) => {
+      if (activeSkill && !isAnyAiBusy) branchCardWithSkill(card, activeSkill);
+    },
+    onToggleStar: handleToggleStar,
+    onToggleSplice: handleToggleSelectMashup,
+    onToggleCollapse: handleToggleCollapse,
+    onEngageOverclock: engageOverclock,
+  };
+
+  useEffect(() => {
+    const isTypingTarget = (target: EventTarget | null): boolean => {
+      if (!(target instanceof HTMLElement)) return false;
+      const tag = target.tagName;
+      return (
+        tag === "INPUT" ||
+        tag === "TEXTAREA" ||
+        tag === "SELECT" ||
+        target.isContentEditable
+      );
+    };
+
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      const state = keyboardHandlersRef.current;
+
+      // Cmd/Ctrl+K always opens/toggles the Command Deck
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCommandPaletteOpen((prev) => !prev);
+        return;
+      }
+
+      if (e.metaKey || e.ctrlKey || e.altKey) return;
+      if (state.hasOpenModal || isTypingTarget(e.target)) return;
+
+      // Track Konami sequence outside inputs/modals
+      const konami = advanceKonamiBuffer(konamiBufferRef.current, e.key);
+      konamiBufferRef.current = konami.nextBuffer;
+      if (konami.matched) {
+        e.preventDefault();
+        state.onEngageOverclock();
+        return;
+      }
+
+      const key = e.key.toLowerCase();
+
+      if (e.key === "/") {
+        e.preventDefault();
+        searchInputRef.current?.focus();
+        return;
+      }
+
+      if (key === "n") {
+        e.preventDefault();
+        setManualComposerState({ open: true, parentCard: null });
+        return;
+      }
+
+      if (e.key === "Escape" && state.focusedCardId) {
+        setFocusedCardId(null);
+        return;
+      }
+
+      const list = state.visibleCards;
+      if (list.length === 0) return;
+
+      if (key === "j" || e.key === "ArrowDown") {
+        e.preventDefault();
+        const currIdx = state.focusedCardId
+          ? list.findIndex((c) => c.id === state.focusedCardId)
+          : -1;
+        const nextCard = list[Math.min(list.length - 1, currIdx + 1)];
+        if (nextCard) {
+          setFocusedCardId(nextCard.id);
+          scrollCardIntoView(nextCard.id);
+        }
+        return;
+      }
+
+      if (key === "k" || e.key === "ArrowUp") {
+        e.preventDefault();
+        const currIdx = state.focusedCardId
+          ? list.findIndex((c) => c.id === state.focusedCardId)
+          : list.length;
+        const prevCard = list[Math.max(0, currIdx - 1)];
+        if (prevCard) {
+          setFocusedCardId(prevCard.id);
+          scrollCardIntoView(prevCard.id);
+        }
+        return;
+      }
+
+      const focusedCard = state.focusedCardId
+        ? list.find((c) => c.id === state.focusedCardId) ?? null
+        : null;
+      if (!focusedCard) return;
+
+      if (key === "s") {
+        e.preventDefault();
+        state.onToggleStar(focusedCard);
+      } else if (key === "x") {
+        e.preventDefault();
+        state.onToggleSplice(focusedCard);
+      } else if (key === "b") {
+        e.preventDefault();
+        state.onQuickBranch(focusedCard);
+      } else if (key === "c" && !state.isFlatView) {
+        e.preventDefault();
+        state.onToggleCollapse(focusedCard);
+      }
+    };
+
+    window.addEventListener("keydown", handleGlobalKeyDown);
+    return () => window.removeEventListener("keydown", handleGlobalKeyDown);
+  }, [scrollCardIntoView]);
 
   useEffect(() => {
     if (!IS_NATIVE) return;
@@ -1220,10 +1701,28 @@ export default function App() {
         {/* TOP HEADER BAR */}
         <header className="px-panel flex shrink-0 items-center justify-between gap-[8px] px-[10px] py-[7px] sm:gap-[12px] sm:px-[14px] sm:py-[8px]">
           <div className="flex min-w-0 flex-1 items-center gap-[8px] sm:gap-[12px]">
-            <span className="font-mono text-[12px] font-bold tracking-[0.08em] whitespace-nowrap text-[var(--deck-cyan)] sm:text-[13px] sm:tracking-[0.1em]">
-              <span className="sm:hidden">N//D</span>
-              <span className="hidden sm:inline">NEURAL//DECK</span>
-            </span>
+            <div className="flex shrink-0 items-center gap-[4px]">
+              <button
+                type="button"
+                onClick={handleBrandClick}
+                aria-label="NEURAL//DECK"
+                className="cursor-pointer bg-transparent p-0 font-mono text-[12px] font-bold tracking-[0.08em] whitespace-nowrap text-[var(--deck-cyan)] select-none sm:text-[13px] sm:tracking-[0.1em]"
+              >
+                <span className="sm:hidden">N//D</span>
+                <span className="hidden sm:inline">NEURAL//DECK</span>
+              </button>
+              {overclockActive && (
+                <button
+                  type="button"
+                  onClick={coolDownOverclock}
+                  title="Overclock Active — click to cool down"
+                  aria-label="Overclock active, click to cool down"
+                  className="flex h-[20px] w-[20px] cursor-pointer items-center justify-center border border-[var(--deck-amber)] bg-[var(--deck-amber-bg)] text-[var(--deck-amber)] hover:brightness-110"
+                >
+                  <PxBoltIcon size={11} color="var(--deck-amber)" />
+                </button>
+              )}
+            </div>
 
             <span className="h-[16px] w-[1px] shrink-0 bg-[var(--deck-border)]" />
 
@@ -1273,6 +1772,18 @@ export default function App() {
             >
               <PxChipIcon size={13} color="var(--deck-magenta)" />
               <span>Skill: {activeSkill?.badge ?? "10X_DIVERGE"}</span>
+            </button>
+
+            {/* Desktop Command Deck Shortcut Trigger */}
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              aria-label="Open Command Deck (Ctrl+K)"
+              title="Command Deck (Ctrl+K / ⌘K)"
+              className="px-chip-idle hidden h-[32px] cursor-pointer items-center gap-[5px] px-[9px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text-muted)] hover:text-[var(--deck-cyan)] lg:flex"
+            >
+              <PxCommandIcon size={12} color="var(--deck-cyan)" />
+              <span>⌘K</span>
             </button>
 
             {/* In-App PWA Install Button (auto-hides in standalone mode) */}
@@ -1350,11 +1861,12 @@ export default function App() {
                     className="pointer-events-none absolute top-1/2 left-[9px] -translate-y-1/2"
                   />
                   <input
+                    ref={searchInputRef}
                     type="search"
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     aria-label="Search ideas or tags"
-                    placeholder="Search ideas..."
+                    placeholder="Search ideas... (/)"
                     className="px-terminal-input h-[30px] w-full pr-[8px] pl-[28px] text-[12px]"
                   />
                 </div>
@@ -1506,6 +2018,7 @@ export default function App() {
                       allSkills={allSkills}
                       activeTag={activeTag}
                       isSelected={selectedMashupSet.has(card.id)}
+                      isKeyboardFocused={focusedCardId === card.id}
                       isBusy={isAnyAiBusy}
                       onQuickBranch={(c) => {
                         if (activeSkill) branchCardWithSkill(c, activeSkill);
@@ -1574,8 +2087,67 @@ export default function App() {
               )}
 
             {/* BOTTOM SEED DOCK */}
-            <footer className="shrink-0 border-t-2 border-[var(--deck-border)] bg-[var(--deck-panel)] px-[12px] py-[8px]">
+            <footer className="shrink-0 border-t-2 border-[var(--deck-border)] bg-[var(--deck-panel)] px-[12px] pt-0 pb-[8px]">
+              {/* Top Drag Handle — pull up for longer multi-paragraph prompts, double-click to reset */}
+              <div
+                role="separator"
+                tabIndex={0}
+                aria-orientation="horizontal"
+                aria-label="Drag to resize prompt field"
+                aria-valuenow={seedBoxHeight}
+                aria-valuemin={MIN_SEED_HEIGHT}
+                aria-valuemax={360}
+                title="Drag up or down to resize prompt (double-click to reset)"
+                onPointerDown={(e) => {
+                  e.preventDefault();
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  seedDragRef.current = {
+                    startY: e.clientY,
+                    startHeight: seedBoxHeight,
+                  };
+                }}
+                onPointerMove={(e) => {
+                  if (!seedDragRef.current) return;
+                  const delta = seedDragRef.current.startY - e.clientY;
+                  setSeedBoxHeight(
+                    clampSeedHeight(seedDragRef.current.startHeight + delta)
+                  );
+                }}
+                onPointerUp={(e) => {
+                  if (seedDragRef.current) {
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    seedDragRef.current = null;
+                  }
+                }}
+                onPointerCancel={() => {
+                  seedDragRef.current = null;
+                }}
+                onDoubleClick={() => setSeedBoxHeight(DEFAULT_SEED_HEIGHT)}
+                onKeyDown={(e) => {
+                  if (e.key === "ArrowUp") {
+                    e.preventDefault();
+                    setSeedBoxHeight((h) => clampSeedHeight(h + 24));
+                  } else if (e.key === "ArrowDown") {
+                    e.preventDefault();
+                    setSeedBoxHeight((h) => clampSeedHeight(h - 24));
+                  } else if (e.key === "Home") {
+                    e.preventDefault();
+                    setSeedBoxHeight(DEFAULT_SEED_HEIGHT);
+                  }
+                }}
+                className="group -mx-[12px] flex h-[16px] cursor-ns-resize touch-none items-center justify-center select-none focus:outline-none focus-visible:bg-[var(--deck-cyan-soft)]"
+              >
+                <span className="flex items-center gap-[3px]" aria-hidden="true">
+                  <span className="h-[2px] w-[14px] bg-[var(--deck-border-strong)] transition-colors group-hover:bg-[var(--deck-cyan)] group-focus-visible:bg-[var(--deck-cyan)]" />
+                  <span className="h-[2px] w-[4px] bg-[var(--deck-text-faint)] transition-colors group-hover:bg-[var(--deck-cyan)] group-focus-visible:bg-[var(--deck-cyan)]" />
+                  <span className="h-[2px] w-[14px] bg-[var(--deck-border-strong)] transition-colors group-hover:bg-[var(--deck-cyan)] group-focus-visible:bg-[var(--deck-cyan)]" />
+                </span>
+              </div>
+
               <textarea
+                ref={seedTextareaRef}
                 value={seedPromptInput}
                 onChange={(e) => {
                   setSeedPromptInput(e.target.value);
@@ -1595,10 +2167,10 @@ export default function App() {
                     if (!isAnyAiBusy) sparkRootIdeas();
                   }
                 }}
-                rows={2}
+                rows={3}
                 aria-label="Brainstorm seed prompt"
                 placeholder='Enter a raw idea, problem, or "what-if" seed... (Ctrl+Enter to spark)'
-                className="px-terminal-input max-h-[110px] w-full resize-none p-[8px] text-[13px] leading-[1.45]"
+                className="px-terminal-input block h-[var(--seed-height,88px)] w-full resize-none overflow-y-auto p-[8px] text-[13px] leading-[1.45]"
               />
 
               <div className="mt-[6px] flex items-center gap-[8px]">
@@ -1612,6 +2184,40 @@ export default function App() {
                   <PxSparkIcon size={13} color="var(--deck-magenta)" />
                   <span>{isSharpening ? "Sharpening..." : "Sharpen Seed"}</span>
                 </button>
+
+                {/* Feature-detected Voice-to-Seed Dictation */}
+                {speechSupported && (
+                  <button
+                    type="button"
+                    onClick={handleToggleVoiceDictation}
+                    aria-label={
+                      isDictating ? "Stop voice dictation" : "Dictate seed idea"
+                    }
+                    aria-pressed={isDictating}
+                    title={
+                      isDictating
+                        ? "Listening — click to stop"
+                        : "Voice-to-Seed dictation"
+                    }
+                    className={`px-touch-ctrl flex h-[34px] shrink-0 cursor-pointer items-center justify-center gap-[5px] px-[10px] font-mono text-[11px] font-bold whitespace-nowrap hover:brightness-110 ${
+                      isDictating
+                        ? "px-grave-badge animate-pulse text-[var(--deck-crimson)]"
+                        : "px-chip-idle text-[var(--deck-text-muted)] hover:text-[var(--deck-cyan)]"
+                    }`}
+                  >
+                    <PxMicIcon
+                      size={13}
+                      color={
+                        isDictating
+                          ? "var(--deck-crimson)"
+                          : "var(--deck-cyan)"
+                      }
+                    />
+                    <span className="hidden sm:inline">
+                      {isDictating ? "Listening" : "Voice"}
+                    </span>
+                  </button>
+                )}
 
                 {previousSeedDraft !== null && (
                   <button
@@ -1661,7 +2267,15 @@ export default function App() {
         </div>
       </div>
 
-      {/* Toast Notification with Interactive Undo */}
+      {/* Brief Pixel Spark Flash on Overclock Engage */}
+      {overclockBurst && (
+        <div
+          aria-hidden="true"
+          className="px-overclock-burst fixed inset-0 z-50"
+        />
+      )}
+
+      {/* Toast Notification with Interactive Undo / Custom Action */}
       {toast && (
         <div
           role="status"
@@ -1676,6 +2290,15 @@ export default function App() {
               className="shrink-0 cursor-pointer bg-[var(--deck-cyan-btn-bg)] px-[8px] py-[3px] font-mono text-[10px] font-bold text-[var(--deck-cyan-btn-text)]"
             >
               Undo
+            </button>
+          )}
+          {toast.actionLabel && toast.onAction && (
+            <button
+              type="button"
+              onClick={toast.onAction}
+              className="shrink-0 cursor-pointer border border-[var(--deck-amber)] bg-[var(--deck-amber-bg)] px-[8px] py-[3px] font-mono text-[10px] font-bold text-[var(--deck-amber)]"
+            >
+              {toast.actionLabel}
             </button>
           )}
         </div>
@@ -1722,6 +2345,37 @@ export default function App() {
         onUpdatePrefs={handleUpdatePrefs}
         onUpdateTuning={handleUpdateTuning}
         onExportBackupJson={() => void handleExportBackupJson()}
+        onImportBackupJson={handleImportBackupJson}
+      />
+
+      {/* COMMAND DECK PALETTE (Ctrl/Cmd+K) */}
+      <CommandPaletteDialog
+        open={commandPaletteOpen}
+        onClose={() => setCommandPaletteOpen(false)}
+        sessions={sessions}
+        activeSessionId={activeSession.id}
+        skills={allSkills}
+        activeSkillId={activeSkill?.id ?? ""}
+        cards={activeSession.cards}
+        theme={uiPrefs.theme}
+        overclockActive={overclockActive}
+        onSelectSession={handleSelectSession}
+        onCreateSession={() => setCreateSessionOpen(true)}
+        onSelectSkill={(skill) => handleSelectSkill(skill, null)}
+        onJumpToCard={handleJumpToCard}
+        onOpenManualIdea={() =>
+          setManualComposerState({ open: true, parentCard: null })
+        }
+        onOpenOptions={() => setOptionsOpen(true)}
+        onOpenExportMarkdown={() => setExportDialogOpen(true)}
+        onDownloadBackup={() => void handleExportBackupJson()}
+        onToggleTheme={() =>
+          handleUpdatePrefs({
+            ...uiPrefs,
+            theme: uiPrefs.theme === "dark" ? "light" : "dark",
+          })
+        }
+        onToggleOverclock={handleToggleOverclock}
       />
 
       {/* SKILLS SHEET */}
