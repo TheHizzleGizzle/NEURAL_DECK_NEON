@@ -144,7 +144,7 @@ Need a specialized lens (e.g., *Regulatory Stress-Test*, *Hardware BOM Minifier*
 - **Anti-Pattern Idea Graveyard**: Banish cards (and their subtrees) with reason tags (`TOO_CLICHE`, `OUT_OF_SCOPE`, `WRONG_VIBE`, `DEAD_END`) or custom rules to inject negative memory into future AI prompts; toggle rules (`Mute Rule` / `Enable Rule`), revive branches, or purge entries.
 - **1-Click Inline Seed Sharpener**: Tighten rough seed ideas into crisp creative briefs with single-click `Revert` back to the prior draft.
 - **Built-in Gemini & OpenRouter Integration**: Web builds proxy requests server-side through Express (`/api/ai/chat`) with built-in Gemini support (`@google/genai`) and OpenRouter OAuth PKCE (`Fast` / `Balanced` / `Deep` reasoning presets, `Grounded` / `Balanced` / `Wild` divergence styles, and session/global context constraints).
-- **Dark/Light Themes, Offline PWA & Exports**: Switch between Dark (*Midnight Cyber-Deck*) and Light (*Daylight Technical Blueprint*) modes, work offline with local `localStorage` persistence, switch/rename/delete sessions, and export Markdown trees or JSON backups.
+- **Dark/Light Themes, Offline PWA & Exports**: Switch between Dark (*Midnight Cyber-Deck*) and Light (*Daylight Technical Blueprint*) modes, work offline with local `localStorage` persistence, switch/rename/delete sessions, export Markdown trees or JSON backups, and import a JSON backup (merge with or replace what's on the device).
 
 ---
 
@@ -193,7 +193,7 @@ Need a specialized lens (e.g., *Regulatory Stress-Test*, *Hardware BOM Minifier*
 | `npm run build` | Build production frontend bundle to `dist/` |
 | `npm start` | Serve the production build via Express (`server.ts --prod`) |
 | `npm run lint` | Run TypeScript type-checking (`tsc --noEmit`) |
-| `npm test` | Run unit tests (`treeUtils.test.ts` and `aiClient.test.ts`) |
+| `npm test` | Run unit tests (`treeUtils`, `aiClient`, and `backupUtils`) |
 | `npm run android:sync` | Build web assets and sync into the Capacitor Android project |
 | `npm run android:apk` | Build debug APK to `apk/neural-deck-<version>-debug.apk` |
 
@@ -230,4 +230,10 @@ To iterate in Android Studio instead: `npm run android:sync`, then open `android
 ### Install on a Phone
 
 Copy `apk/neural-deck-<version>-debug.apk` to the phone and open it (allow "Install unknown apps" for your file manager when prompted), or with USB debugging on: `adb install -r apk/neural-deck-<version>-debug.apk`.
-Updates must be signed with the same key: debug builds use this machine's `~/.android/debug.keystore`, so always build updates on the same machine. Installing a build signed with a different key requires uninstalling first, which **erases all sessions** — and there is no backup *import* yet, so an exported JSON backup is a readable copy, not a restore point.
+Updates must be signed with the same key: debug builds use this machine's `~/.android/debug.keystore`, so always build updates on the same machine. Installing a build signed with a different key requires uninstalling first, which **erases all sessions**, so export a JSON backup first and restore it afterwards with **Options → Import JSON** (choose merge or replace).
+
+---
+
+## License
+
+MIT, see [LICENSE](LICENSE). Bundled fonts are under the SIL Open Font License 1.1; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
