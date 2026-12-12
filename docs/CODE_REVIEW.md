@@ -5,16 +5,18 @@ Scope: the whole repo at `ce128be` (HEAD), reviewed for correctness/state, serve
 **Status** is against the current working tree, which adds the Android (Capacitor) build:
 ✅ fixed · 🟡 partly fixed · ⬜ open.
 
-## Highest priority (open)
+> **Status update 2026-12-12** (at `5109589`): the six highest-priority items and the repo-hygiene table were re-checked against the code. The other sections predate `60060db` (2026-11-23), whose commit message claims fixes for most of them; those rows have not been re-verified.
+
+## Highest priority
 
 | # | Status | Severity | Where | Finding |
 |---|---|---|---|---|
-| 1 | ⬜ | **High** | `src/App.tsx` (backup), `src/utils/storage.ts` | **No backup import.** All data lives in WebView `localStorage`. Export now works on Android (share sheet), but there is no way to restore it. Uninstalling (e.g. to install a build signed with a different key) or "Clear storage" loses every session. *Fix:* add "Import backup" that validates and merges `sessions` / `customSkills` / `tuning` / `uiPrefs`. |
-| 2 | ⬜ | **High** (web) | `server.ts:558` | **`/api/ai/chat` is an open, unauthenticated, unrate-limited proxy** for the server's `GEMINI_API_KEY` (2 MB body, caller picks `deep`/HIGH thinking). Anyone with the URL can spend your quota. *Fix:* require caller identity, add rate limiting (e.g. `express-rate-limit`), cut the body limit to ~64 KB, cap prompt length. Not relevant to the APK (no server). |
-| 3 | ⬜ | Medium (web) | `src/App.tsx:301` | **OAuth `postMessage` listener trusts spoofable origins** (`*.run.app`, anything *containing* `localhost`) and never checks `event.source` or that a connect is pending, so an attacker page can inject its own OpenRouter session token. *Fix:* exact-match the callback origin, check `event.source === popup`, require a pending flow. |
-| 4 | ⬜ | Medium | `src/utils/storage.ts:142` | **`saveSessions`/`saveCustomSkills` swallow `QuotaExceededError`.** Once storage is full, work only lives in memory and is lost when Android kills the app. "Forged custom skill" toasts even when the save failed. *Fix:* surface a "storage full — export now" banner; consider IndexedDB/Filesystem on native. |
-| 5 | ⬜ | Medium | `src/App.tsx:262` | **Undo restores a whole-session snapshot**, silently discarding everything done in the 6 s window (AI results that landed, stars, ratings, constraint edits). *Fix:* make undo an inverse operation (revive that graveyard entry). |
-| 6 | ⬜ | Medium | `src/ai/aiClient.ts:573` | **Unguarded `JSON.parse` in `synthesizeConvergenceBrief`.** A prose reply (likely after the OpenRouter no-`response_format` retry) throws, and the paid output is discarded; a `null` reply is a TypeError. `sharpenSeedPrompt` can write raw JSON into the seed box. *Fix:* try/catch with the existing `Summary: raw` fallback. |
+| 1 | ✅ | **High** | `src/App.tsx` (backup), `src/utils/storage.ts` | *Fixed in `5109589`:* **Options → Import JSON** validates and previews the file, then merges (newer `updatedAt` wins on ID collisions) or replaces. Restores sessions and custom skills; `tuning` and `uiPrefs` are parsed but not applied yet. Not yet tried on a device. Original finding: **No backup import.** All data lives in WebView `localStorage`. Export now works on Android (share sheet), but there is no way to restore it. Uninstalling (e.g. to install a build signed with a different key) or "Clear storage" loses every session. *Fix:* add "Import backup" that validates and merges `sessions` / `customSkills` / `tuning` / `uiPrefs`. |
+| 2 | 🟡 | **High** (web) | `server.ts:543` | *`60060db`: body limit now 128 KB and server AI calls use `AbortSignal.timeout`. Still no caller auth or rate limit; this only matters if the web build is deployed publicly with a server key (it isn't, as of 2026-12-12).* Original finding: **`/api/ai/chat` is an open, unauthenticated, unrate-limited proxy** for the server's `GEMINI_API_KEY` (2 MB body, caller picks `deep`/HIGH thinking). Anyone with the URL can spend your quota. *Fix:* require caller identity, add rate limiting (e.g. `express-rate-limit`), cut the body limit to ~64 KB, cap prompt length. Not relevant to the APK (no server). |
+| 3 | ✅ | Medium (web) | `src/App.tsx:503` | *Fixed in `60060db`: the listener requires a pending popup, `event.source === popup` and an exact origin match.* Original finding: **OAuth `postMessage` listener trusts spoofable origins** (`*.run.app`, anything *containing* `localhost`) and never checks `event.source` or that a connect is pending, so an attacker page can inject its own OpenRouter session token. *Fix:* exact-match the callback origin, check `event.source === popup`, require a pending flow. |
+| 4 | ✅ | Medium | `src/utils/storage.ts:187` | *Fixed: `saveSessions`/`saveCustomSkills` return `false` on failure, the app shows a storage-full banner and toast, and "Forged custom skill" only toasts on success.* Original finding: **`saveSessions`/`saveCustomSkills` swallow `QuotaExceededError`.** Once storage is full, work only lives in memory and is lost when Android kills the app. "Forged custom skill" toasts even when the save failed. *Fix:* surface a "storage full — export now" banner; consider IndexedDB/Filesystem on native. |
+| 5 | ✅ | Medium | `src/App.tsx:121` | *Fixed: typed inverse `UndoAction`s replace whole-session snapshots.* Original finding: **Undo restores a whole-session snapshot**, silently discarding everything done in the 6 s window (AI results that landed, stars, ratings, constraint edits). *Fix:* make undo an inverse operation (revive that graveyard entry). |
+| 6 | ✅ | Medium | `src/ai/aiClient.ts:560` | *Fixed: brief and seed-sharpener parsing are wrapped in try/catch with a prose fallback.* Original finding: **Unguarded `JSON.parse` in `synthesizeConvergenceBrief`.** A prose reply (likely after the OpenRouter no-`response_format` retry) throws, and the paid output is discarded; a `null` reply is a TypeError. `sharpenSeedPrompt` can write raw JSON into the seed box. *Fix:* try/catch with the existing `Summary: raw` fallback. |
 
 ## Android / APK readiness
 
@@ -66,12 +68,13 @@ Scope: the whole repo at `ce128be` (HEAD), reviewed for correctness/state, serve
 | Status | Finding |
 |---|---|
 | ✅ | `package-lock.json` was out of sync (missing `vite-plugin-pwa`), so `npm ci` failed. Re-synced. |
-| ⬜ | `bun.lock` is now stale against `package.json` (Capacitor, fonts, genai range). Pick one package manager and delete the other lockfile. |
+| ✅ | `5109589` regenerated both lockfiles from a stale dependency list (no Capacitor, fonts or `vite-plugin-pwa`; `@google/genai` back to `>=2.29.1`), so `npm ci` failed again. 2026-12-12: `package-lock.json` regenerated and `bun.lock` deleted (npm is the package manager in the README and scripts). `npm ci`, `npm test` (16/16), `npm run lint` and `npm run build` pass. |
 | ✅ | `.gitignore` lacked `node_modules`, `dist`, `.env`. Added (plus `apk/`). |
-| ⬜ | `dev-dist/` (generated dev service worker) is committed. Remove it and ignore it. |
+| ✅ | `dev-dist/` (generated dev service worker) was committed. Now untracked and ignored. |
 | ✅ | `"@google/genai": ">=2.29.1"` accepted any future major. Now `^3.6.1` (it ships in the APK). |
 | ✅ | `treeUtils.test.ts` had no runner. `npm test` added (7/7 pass). |
-| ⬜ | README describes features that don't exist: "Prompt Optimizer Lab" (CO-STAR, SOCRATIC…), OPENAI/GROQ/DEEPSEEK/CUSTOM_URL presets, "divergence temperature", "endpoint ping diagnostics". |
+| ✅ | No LICENSE file (all rights reserved by default on a public repo). Added MIT plus `THIRD_PARTY_NOTICES.md` for the OFL-1.1 fonts. |
+| ✅ | *No longer in the README (re-checked 2026-12-12):* README describes features that don't exist: "Prompt Optimizer Lab" (CO-STAR, SOCRATIC…), OPENAI/GROQ/DEEPSEEK/CUSTOM_URL presets, "divergence temperature", "endpoint ping diagnostics". |
 
 ## Notes on the Android build
 
