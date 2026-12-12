@@ -1,0 +1,49 @@
+# Runs on every push to main and every pull request.
+# Main job: catch a broken or stale package-lock.json (for example after an
+# AI Studio sync rewrites it) before it reaches a phone build.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Lockfile guard
+        run: |
+          if [ -f bun.lock ] || [ -f bun.lockb ]; then
+            echo "::error::A bun lockfile is back. This repo uses npm only; delete bun.lock and keep package-lock.json."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install (fails if package-lock.json is out of sync with package.json)
+        run: npm ci
+
+      - name: Unit tests
+        run: npm test
+
+      - name: Type check
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
