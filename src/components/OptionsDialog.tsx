@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   AiProvider,
   DeckTuningConfig,
@@ -13,7 +13,9 @@ import {
   summarizeBackup,
   validateAndParseBackup,
 } from "../utils/backupUtils";
-import { usePWAInstall } from "../hooks/usePWAInstall";
+import { IS_NATIVE } from "../platform/native";
+import { getGeminiPresetInfo, getKeyPrefixWarning } from "../ai/modelConfig";
+import { isMobileChromium, isStandaloneDisplayMode } from "../utils/browserEnv";
 import { NativeDialog } from "./NativeDialog";
 import { PxImportIcon, PxSlidersIcon } from "./PixelIcons";
 
@@ -22,16 +24,13 @@ interface OptionsDialogProps {
   onClose: () => void;
   prefs: UiPreferences;
   tuning: DeckTuningConfig;
-  openRouterConnected: boolean;
-  /** Native app: no server, so providers are called directly with the user's own keys. */
-  directProviderMode: boolean;
   providerKeys: ProviderKeys;
+  keySaveFailed: boolean;
+  inAppBrowserName: string | null;
+  buildLabel: string;
   onUpdateProviderKeys: (next: ProviderKeys) => void;
-  openRouterConnecting: boolean;
   openRouterModels: OpenRouterModelInfo[];
   featuredModels: OpenRouterModelInfo[];
-  onConnectOpenRouter: () => void;
-  onDisconnectOpenRouter: () => void;
   onUpdatePrefs: (next: UiPreferences) => void;
   onUpdateTuning: (next: DeckTuningConfig) => void;
   onExportBackupJson: () => void;
@@ -39,20 +38,12 @@ interface OptionsDialogProps {
     payload: ParsedBackupPayload,
     mode: BackupImportMode
   ) => void;
+  onCopyDiagnostics: () => Promise<boolean>;
 }
 
 const THEMES: Array<{ id: ThemeMode; label: string; desc: string }> = [
   { id: "dark", label: "Dark Mode", desc: "Midnight cyber-deck" },
   { id: "light", label: "Light Mode", desc: "Daylight blueprint" },
-];
-
-const PROVIDERS: Array<{ id: AiProvider; label: string; desc: string }> = [
-  { id: "gemini", label: "Built-in Gemini", desc: "Ready immediately" },
-  {
-    id: "openrouter",
-    label: "OpenRouter OAuth",
-    desc: "Use your account & models",
-  },
 ];
 
 const DIRECT_PROVIDERS: Array<{ id: AiProvider; label: string; desc: string }> = [
@@ -62,25 +53,30 @@ const DIRECT_PROVIDERS: Array<{ id: AiProvider; label: string; desc: string }> =
 
 interface ApiKeyFieldProps {
   id: string;
+  provider: AiProvider;
   label: string;
   value: string;
+  saveFailed: boolean;
   placeholder: string;
   getKeyUrl: string;
   getKeyLabel: string;
   onChange: (next: string) => void;
 }
 
-/** Masked API key input. Keys live in app-private storage and are never exported. */
+/** Masked API key input. Keys live in local device storage and are never included in backups. */
 const ApiKeyField: React.FC<ApiKeyFieldProps> = ({
   id,
+  provider,
   label,
   value,
+  saveFailed,
   placeholder,
   getKeyUrl,
   getKeyLabel,
   onChange,
 }) => {
   const [reveal, setReveal] = useState(false);
+  const prefixWarning = getKeyPrefixWarning(provider, value);
   return (
     <div className="space-y-[6px]">
       <div className="flex items-center justify-between gap-[8px]">
@@ -92,10 +88,18 @@ const ApiKeyField: React.FC<ApiKeyFieldProps> = ({
         </label>
         <span
           className={`font-mono text-[10px] font-bold ${
-            value ? "text-[var(--deck-green)]" : "text-[var(--deck-amber)]"
+            saveFailed
+              ? "text-[var(--deck-crimson)]"
+              : value
+              ? "text-[var(--deck-green)]"
+              : "text-[var(--deck-amber)]"
           }`}
         >
-          {value ? "Key saved" : "No key"}
+          {saveFailed
+            ? "Save failed (storage full)"
+            : value
+            ? "Key saved"
+            : "No key"}
         </span>
       </div>
       <div className="flex gap-[6px]">
@@ -129,9 +133,18 @@ const ApiKeyField: React.FC<ApiKeyFieldProps> = ({
           </button>
         )}
       </div>
+      {prefixWarning && (
+        <div
+          role="alert"
+          className="border border-[var(--deck-amber)] bg-[var(--deck-amber-bg)] px-[9px] py-[6px] text-[11px] leading-[1.4] text-[var(--deck-amber)]"
+        >
+          {prefixWarning}
+        </div>
+      )}
       <div className="text-[11px] leading-[1.4] text-[var(--deck-text-muted)]">
-        Saved in this app&apos;s private storage (never in exports) and sent only to the
-        provider.{" "}
+        {IS_NATIVE
+          ? "Saved in this app's storage on your phone (never in backups) and sent only to the provider."
+          : "Saved in this browser on this device (never in backups) and sent only to the provider. Avoid saving keys on shared computers, and consider setting a spend limit on your key."}{" "}
         <a
           href={getKeyUrl}
           target="_blank"
@@ -150,30 +163,56 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
   onClose,
   prefs,
   tuning,
-  openRouterConnected,
-  directProviderMode,
   providerKeys,
+  keySaveFailed,
+  inAppBrowserName,
+  buildLabel,
   onUpdateProviderKeys,
-  openRouterConnecting,
   openRouterModels,
   featuredModels,
-  onConnectOpenRouter,
-  onDisconnectOpenRouter,
   onUpdatePrefs,
   onUpdateTuning,
   onExportBackupJson,
   onImportBackupJson,
+  onCopyDiagnostics,
 }) => {
-  const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
+  const isStandalone = isStandaloneDisplayMode();
+  const mobileChromium =
+    typeof navigator !== "undefined"
+      ? isMobileChromium(navigator.userAgent)
+      : false;
   const [modelSearch, setModelSearch] = useState("");
   const [pendingBackup, setPendingBackup] = useState<ParsedBackupPayload | null>(
     null
   );
   const [backupFileName, setBackupFileName] = useState<string>("");
   const [backupError, setBackupError] = useState<string | null>(null);
+  const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
+  const diagnosticsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const titleId = useId();
   const modelSelectId = useId();
+
+  useEffect(() => {
+    return () => {
+      if (diagnosticsTimerRef.current !== null) {
+        clearTimeout(diagnosticsTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyDiagnosticsClick = async () => {
+    const copied = await onCopyDiagnostics();
+    if (!copied) return;
+    setDiagnosticsCopied(true);
+    if (diagnosticsTimerRef.current !== null) {
+      clearTimeout(diagnosticsTimerRef.current);
+    }
+    diagnosticsTimerRef.current = setTimeout(() => {
+      setDiagnosticsCopied(false);
+      diagnosticsTimerRef.current = null;
+    }, 2000);
+  };
 
   const pendingSummary = useMemo(
     () => (pendingBackup ? summarizeBackup(pendingBackup) : null),
@@ -248,27 +287,16 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
       </div>
 
         <div className="mt-[14px] space-y-[18px]">
-          {/* AI Engine & Multi-User OAuth Model Selection */}
+          {/* AI Engine & BYOK Model Selection */}
           <div className="space-y-[10px]">
             <div className="flex items-center justify-between gap-[8px]">
               <div className="font-mono text-[11px] font-bold text-[var(--deck-text)]">
                 AI Engine &amp; Model Selection
               </div>
-              {tuning.provider === "openrouter" && !directProviderMode && (
-                <span
-                  className={`font-mono text-[10px] font-bold ${
-                    openRouterConnected
-                      ? "text-[var(--deck-green)]"
-                      : "text-[var(--deck-amber)]"
-                  }`}
-                >
-                  {openRouterConnected ? "OAuth Connected" : "Not Connected"}
-                </span>
-              )}
             </div>
 
             <div className="grid grid-cols-2 gap-[8px]">
-              {(directProviderMode ? DIRECT_PROVIDERS : PROVIDERS).map((p) => {
+              {DIRECT_PROVIDERS.map((p) => {
                 const active = tuning.provider === p.id;
                 return (
                   <button
@@ -297,54 +325,19 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
 
             {tuning.provider === "openrouter" ? (
               <div className="space-y-[10px] border border-[var(--deck-border)] bg-[var(--deck-panel-alt)] p-[12px]">
-                {directProviderMode ? (
-                  <ApiKeyField
-                    id="openrouter-api-key"
-                    label="OpenRouter API Key"
-                    value={providerKeys.openRouterApiKey}
-                    placeholder="sk-or-v1-..."
-                    getKeyUrl="https://openrouter.ai/keys"
-                    getKeyLabel="Get a key at openrouter.ai/keys"
-                    onChange={(next) =>
-                      onUpdateProviderKeys({ ...providerKeys, openRouterApiKey: next })
-                    }
-                  />
-                ) : (
-                <div className="flex flex-wrap items-center justify-between gap-[8px]">
-                  <div className="min-w-0 flex-1">
-                    <div className="font-mono text-[12px] font-bold text-[var(--deck-text)]">
-                      {openRouterConnected
-                        ? "Your OpenRouter Account"
-                        : "Connect via OpenRouter OAuth"}
-                    </div>
-                    <div className="mt-[2px] text-[11px] leading-[1.4] text-[var(--deck-text-muted)]">
-                      {openRouterConnected
-                        ? "Requests run on your own OpenRouter credits through the server proxy for this session."
-                        : "Sign in with your own OpenRouter account so your brainstorms use your credits and chosen model."}
-                    </div>
-                  </div>
-                  {openRouterConnected ? (
-                    <button
-                      type="button"
-                      onClick={onDisconnectOpenRouter}
-                      className="px-grave-badge text-[var(--deck-crimson)] h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap"
-                    >
-                      Disconnect
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      disabled={openRouterConnecting}
-                      onClick={onConnectOpenRouter}
-                      className="px-btn-cyan h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap disabled:opacity-50"
-                    >
-                      {openRouterConnecting
-                        ? "Opening..."
-                        : "Connect OpenRouter"}
-                    </button>
-                  )}
-                </div>
-                )}
+                <ApiKeyField
+                  id="openrouter-api-key"
+                  provider="openrouter"
+                  label="OpenRouter API Key"
+                  value={providerKeys.openRouterApiKey}
+                  saveFailed={keySaveFailed}
+                  placeholder="sk-or-v1-..."
+                  getKeyUrl="https://openrouter.ai/keys"
+                  getKeyLabel="Get a key at openrouter.ai/keys"
+                  onChange={(next) =>
+                    onUpdateProviderKeys({ ...providerKeys, openRouterApiKey: next })
+                  }
+                />
 
                 {/* Quick-Pick Models */}
                 <div className="border-t border-[var(--deck-border)] pt-[10px]">
@@ -361,14 +354,19 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
                           onClick={() =>
                             onUpdateTuning({ ...tuning, openRouterModel: m.id })
                           }
-                          className={`cursor-pointer truncate px-[8px] py-[6px] text-left font-mono text-[10px] font-bold ${
+                          className={`flex cursor-pointer items-center justify-between gap-[6px] px-[8px] py-[6px] text-left font-mono text-[10px] font-bold ${
                             active
                               ? "px-chip-active"
                               : "px-chip-idle text-[var(--deck-text-muted)] hover:text-[var(--deck-text)]"
                           }`}
                           title={m.id}
                         >
-                          {m.name}
+                          <span className="min-w-0 truncate">{m.name}</span>
+                          {m.isFree && (
+                            <span className="shrink-0 border border-[var(--deck-green)] bg-[var(--deck-green-bg)] px-[4px] py-[1px] font-mono text-[9px] font-bold text-[var(--deck-green)]">
+                              FREE
+                            </span>
+                          )}
                         </button>
                       );
                     })}
@@ -417,12 +415,14 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
                   </select>
                 </div>
               </div>
-            ) : directProviderMode ? (
+            ) : (
               <div className="space-y-[8px] border border-[var(--deck-border)] bg-[var(--deck-panel-alt)] p-[12px]">
                 <ApiKeyField
                   id="gemini-api-key"
+                  provider="gemini"
                   label="Gemini API Key"
                   value={providerKeys.geminiApiKey}
+                  saveFailed={keySaveFailed}
                   placeholder="AIza..."
                   getKeyUrl="https://aistudio.google.com/apikey"
                   getKeyLabel="Get a free key at aistudio.google.com/apikey"
@@ -431,18 +431,19 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
                   }
                 />
                 <div className="text-[11px] leading-[1.45] text-[var(--deck-text-muted)]">
-                  Uses <strong className="text-[var(--deck-text)]">Gemini 4</strong> (or{" "}
-                  <strong className="text-[var(--deck-text)]">Gemini 3.1 Flash Lite</strong> in Fast
-                  mode). Switch to <strong className="text-[var(--deck-text)]">OpenRouter</strong> to
-                  use Claude, GPT, DeepSeek, or Llama with your own OpenRouter key.
+                  Uses{" "}
+                  <strong className="text-[var(--deck-text)]">
+                    {getGeminiPresetInfo("balanced").label}
+                  </strong>{" "}
+                  (or{" "}
+                  <strong className="text-[var(--deck-text)]">
+                    {getGeminiPresetInfo("fast").label}
+                  </strong>{" "}
+                  in Fast mode). Switch to{" "}
+                  <strong className="text-[var(--deck-text)]">OpenRouter</strong>{" "}
+                  to use Claude, GPT, DeepSeek, or Llama with your own OpenRouter
+                  key.
                 </div>
-              </div>
-            ) : (
-              <div className="border border-[var(--deck-border)] bg-[var(--deck-panel-alt)] px-[12px] py-[9px] text-[11px] leading-[1.45] text-[var(--deck-text-muted)]">
-                Using built-in <strong className="text-[var(--deck-text)]">Gemini 4</strong>{" "}
-                (or <strong className="text-[var(--deck-text)]">Gemini 3.1 Flash Lite</strong>{" "}
-                in Fast mode). Switch to <strong className="text-[var(--deck-text)]">OpenRouter OAuth</strong>{" "}
-                above to connect your own account and pick Claude, GPT, DeepSeek, or Llama models.
               </div>
             )}
           </div>
@@ -540,40 +541,40 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
             </div>
           </div>
 
-          {/* Install as App (PWA) — not applicable inside the native app */}
-          {!directProviderMode && (
-          <div className="border-t border-[var(--deck-border)] pt-[14px]">
-            <div className="flex items-center justify-between gap-[10px]">
-              <div>
-                <div className="font-mono text-[11px] font-bold text-[var(--deck-text)]">
-                  Install App (PWA)
+          {/* Install App (PWA) — web only, hidden inside native APK */}
+          {!IS_NATIVE && (
+            <div className="border-t border-[var(--deck-border)] pt-[14px]">
+              <div className="flex items-start justify-between gap-[10px]">
+                <div className="min-w-0 flex-1 space-y-[6px]">
+                  <div className="font-mono text-[11px] font-bold text-[var(--deck-text)]">
+                    Install App (PWA)
+                  </div>
+                  {inAppBrowserName ? (
+                    <div
+                      role="alert"
+                      className="border border-[var(--deck-amber)] bg-[var(--deck-amber-bg)] px-[10px] py-[8px] text-[11px] leading-[1.45] text-[var(--deck-amber)]"
+                    >
+                      Opened inside {inAppBrowserName}. Tap ⋮ → Open in Chrome
+                      so your saved keys stay in Chrome and you can install the
+                      app.
+                    </div>
+                  ) : (
+                    <div className="text-[11px] leading-[1.45] text-[var(--deck-text-muted)]">
+                      {isStandalone
+                        ? "Installed and running as a standalone app. Updates load automatically when online."
+                        : mobileChromium
+                        ? "In Chrome, tap ⋮ → Install app (or Add to Home screen). Requires an internet connection."
+                        : "Click the Install icon in Chrome's address bar (or ⋮ → Cast, save, and share → Install page as app). Requires an internet connection."}
+                    </div>
+                  )}
                 </div>
-                <div className="text-[11px] text-[var(--deck-text-muted)]">
-                  {isInstalled
-                    ? "Running in standalone app mode with offline cache."
-                    : isInstallable
-                    ? "Install on desktop or mobile for a standalone window & offline access."
-                    : isIOS
-                    ? "In Safari, tap Share → Add to Home Screen to install."
-                    : "Use your browser address bar Install icon (or Add to Home Screen on mobile)."}
-                </div>
+                {!inAppBrowserName && isStandalone && (
+                  <span className="shrink-0 font-mono text-[11px] font-bold text-[var(--deck-green)]">
+                    Installed
+                  </span>
+                )}
               </div>
-              {isInstallable && !isInstalled && (
-                <button
-                  type="button"
-                  onClick={() => void install()}
-                  className="px-btn-green h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap"
-                >
-                  Install App
-                </button>
-              )}
-              {isInstalled && (
-                <span className="shrink-0 font-mono text-[11px] font-bold text-[var(--deck-green)]">
-                  Installed
-                </span>
-              )}
             </div>
-          </div>
           )}
 
           {/* Local Data Backup & Restore */}
@@ -584,9 +585,9 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
                   Local Data Backup &amp; Restore
                 </div>
                 <div className="text-[11px] text-[var(--deck-text-muted)]">
-                  {directProviderMode
-                    ? "Export or merge sessions & custom skills as JSON (API keys are never included)"
-                    : "Download or import sessions & custom skills across desktop and mobile"}
+                  Transfer sessions &amp; custom skills between devices (JSON
+                  backup; API keys are never included). Use Export in the top
+                  bar for readable Markdown.
                 </div>
               </div>
               <div className="flex shrink-0 items-center gap-[6px]">
@@ -611,7 +612,7 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
                   onClick={onExportBackupJson}
                   className="px-chip-active px-touch-ctrl h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap"
                 >
-                  {directProviderMode ? "Save JSON" : "Download JSON"}
+                  {IS_NATIVE ? "Save JSON" : "Download JSON"}
                 </button>
               </div>
             </div>
@@ -640,8 +641,10 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
                     {pendingSummary.customSkillCount === 1 ? "skill" : "skills"}
                   </div>
                   <div className="mt-[2px] text-[11px] text-[var(--deck-text-muted)]">
-                    Merge keeps your current sessions and updates matching IDs only if
-                    the backup is newer. API keys are never touched.
+                    Merge keeps your current sessions, local tuning, and theme
+                    (updating matching IDs only if the backup is newer). Replace
+                    All restores sessions, custom skills, tuning, and theme from
+                    the backup. API keys are never touched.
                   </div>
                 </div>
                 <div className="flex flex-wrap items-center gap-[6px]">
@@ -672,6 +675,29 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
                 </div>
               </div>
             )}
+          </div>
+
+          {/* Diagnostics */}
+          <div className="border-t border-[var(--deck-border)] pt-[14px]">
+            <div className="flex flex-wrap items-center justify-between gap-[10px]">
+              <div className="min-w-0 flex-1">
+                <div className="font-mono text-[11px] font-bold text-[var(--deck-text)]">
+                  Diagnostics
+                </div>
+                <div className="font-mono text-[11px] text-[var(--deck-text-muted)]">
+                  Build {buildLabel}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  void handleCopyDiagnosticsClick();
+                }}
+                className="px-chip-idle px-touch-ctrl h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110"
+              >
+                {diagnosticsCopied ? "Copied!" : "Copy Diagnostics"}
+              </button>
+            </div>
           </div>
         </div>
     </NativeDialog>

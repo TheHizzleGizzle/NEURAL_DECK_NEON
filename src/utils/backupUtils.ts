@@ -12,6 +12,10 @@ import type {
   SynthesizedBrief,
   UiPreferences,
 } from "../types/deck";
+import {
+  DEFAULT_OPENROUTER_MODEL,
+  RETIRED_OPENROUTER_MODELS,
+} from "../ai/openRouterCatalog";
 
 export const MAX_BACKUP_BYTES = 5 * 1024 * 1024; // 5 MB safety cap
 const HEX_COLOR_RE = /^#[0-9a-fA-F]{6}$/;
@@ -472,6 +476,45 @@ export function mergeBackupData(
       updatedSessions,
       addedSkills,
       totalSessions: mergedSessions.length,
+    },
+  };
+}
+
+/**
+ * Reconciles tuning & UI preferences on backup import.
+ * - "merge": preserves local tuning and UI preferences unchanged.
+ * - "replace": overlays sanitized incoming tuning/uiPrefs onto current local
+ *   settings and maps any retired OpenRouter model to DEFAULT_OPENROUTER_MODEL.
+ */
+export function resolveImportedPreferences(
+  currentTuning: DeckTuningConfig,
+  currentUiPrefs: UiPreferences,
+  incoming: ParsedBackupPayload,
+  mode: BackupImportMode
+): { tuning: DeckTuningConfig; uiPrefs: UiPreferences } {
+  if (mode === "merge") {
+    return { tuning: currentTuning, uiPrefs: currentUiPrefs };
+  }
+
+  const mergedTuning: DeckTuningConfig = {
+    ...currentTuning,
+    ...incoming.tuning,
+  };
+  const rawModel =
+    typeof mergedTuning.openRouterModel === "string"
+      ? mergedTuning.openRouterModel.trim()
+      : "";
+  if (!rawModel || RETIRED_OPENROUTER_MODELS.has(rawModel)) {
+    mergedTuning.openRouterModel = DEFAULT_OPENROUTER_MODEL;
+  } else {
+    mergedTuning.openRouterModel = rawModel;
+  }
+
+  return {
+    tuning: mergedTuning,
+    uiPrefs: {
+      ...currentUiPrefs,
+      ...incoming.uiPrefs,
     },
   };
 }

@@ -10,6 +10,7 @@ import type {
   ReasoningPreset,
   SynthesizedBrief,
 } from "../types/deck";
+import { GEMINI_PRESETS } from "../ai/modelConfig";
 import { classifyQuadrant } from "../utils/treeUtils";
 import {
   PxSkullIcon,
@@ -19,7 +20,7 @@ import {
   PxTargetIcon,
 } from "./PixelIcons";
 
-interface WorkstationRailProps {
+export interface WorkstationRailProps {
   activeTab: RailTab;
   onTabChange: (tab: RailTab) => void;
   starredCards: IdeaCard[];
@@ -31,6 +32,7 @@ interface WorkstationRailProps {
   onUpdateRatings: (cardId: string, ratings: IdeaRatings) => void;
   onToggleStar: (card: IdeaCard) => void;
   onSynthesizeBrief: (format: BriefFormat) => void;
+  onCancelSynthesize?: () => void;
   onClearBrief: () => void;
   onCopyBrief: (brief: SynthesizedBrief) => void;
   onToggleGraveMute: (entryId: string) => void;
@@ -60,10 +62,26 @@ const REASONING_OPTIONS: Array<{
   id: ReasoningPreset;
   label: string;
   desc: string;
+  tooltip: string;
 }> = [
-  { id: "fast", label: "Fast", desc: "Quick rapid-fire drafts" },
-  { id: "balanced", label: "Balanced", desc: "Default Gemini 4 depth" },
-  { id: "deep", label: "Deep", desc: "Max strategic reasoning" },
+  {
+    id: "fast",
+    label: "Fast",
+    desc: GEMINI_PRESETS.fast.label,
+    tooltip: GEMINI_PRESETS.fast.shortDesc,
+  },
+  {
+    id: "balanced",
+    label: "Balanced",
+    desc: GEMINI_PRESETS.balanced.label,
+    tooltip: GEMINI_PRESETS.balanced.shortDesc,
+  },
+  {
+    id: "deep",
+    label: "Deep",
+    desc: GEMINI_PRESETS.deep.label,
+    tooltip: GEMINI_PRESETS.deep.shortDesc,
+  },
 ];
 
 function quadrantVarColor(
@@ -87,6 +105,7 @@ export const WorkstationRail: React.FC<WorkstationRailProps> = ({
   onUpdateRatings,
   onToggleStar,
   onSynthesizeBrief,
+  onCancelSynthesize,
   onClearBrief,
   onCopyBrief,
   onToggleGraveMute,
@@ -359,19 +378,30 @@ export const WorkstationRail: React.FC<WorkstationRailProps> = ({
                     })}
                   </div>
 
-                  <button
-                    type="button"
-                    disabled={isSynthesizing}
-                    onClick={() => onSynthesizeBrief(briefFormat)}
-                    className="px-btn-cyan mt-[10px] flex h-[36px] w-full cursor-pointer items-center justify-center gap-[6px] font-mono text-[11px] font-bold hover:brightness-110 disabled:opacity-50"
-                  >
-                    <PxSparkIcon size={13} color="var(--deck-cyan-btn-text)" />
-                    <span>
-                      {isSynthesizing
-                        ? "Synthesizing Brief..."
-                        : "Synthesize Action Brief"}
-                    </span>
-                  </button>
+                  <div className="mt-[10px] flex items-center gap-[6px]">
+                    <button
+                      type="button"
+                      disabled={isSynthesizing}
+                      onClick={() => onSynthesizeBrief(briefFormat)}
+                      className="px-btn-cyan px-touch-ctrl flex h-[36px] min-w-0 flex-1 cursor-pointer items-center justify-center gap-[6px] font-mono text-[11px] font-bold hover:brightness-110 disabled:opacity-50"
+                    >
+                      <PxSparkIcon size={13} color="var(--deck-cyan-btn-text)" />
+                      <span className="truncate">
+                        {isSynthesizing
+                          ? "Synthesizing Brief..."
+                          : "Synthesize Action Brief"}
+                      </span>
+                    </button>
+                    {isSynthesizing && onCancelSynthesize && (
+                      <button
+                        type="button"
+                        onClick={onCancelSynthesize}
+                        className="px-grave-badge px-touch-ctrl h-[36px] shrink-0 cursor-pointer px-[10px] font-mono text-[11px] font-bold text-[var(--deck-crimson)] hover:brightness-110"
+                      >
+                        Cancel
+                      </button>
+                    )}
+                  </div>
                 </div>
               </>
             )}
@@ -679,6 +709,7 @@ export const WorkstationRail: React.FC<WorkstationRailProps> = ({
                       <button
                         key={opt.id}
                         type="button"
+                        title={opt.tooltip}
                         onClick={() =>
                           onUpdateTuning({ ...tuning, reasoningPreset: opt.id })
                         }

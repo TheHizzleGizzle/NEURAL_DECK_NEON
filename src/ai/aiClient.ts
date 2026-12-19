@@ -11,14 +11,7 @@ import type {
 import { generateId } from "../data/starterSession";
 import { classifyQuadrant, normalizeTag } from "../utils/treeUtils";
 import { loadProviderKeys } from "../utils/storage";
-import { IS_NATIVE } from "../platform/native";
 import { fetchOpenRouterCatalogDirect, runDirectChat } from "./directProviders";
-
-/**
- * Native (APK) builds have no Express server, so they call providers directly
- * with the user's own keys. The web build keeps using the server proxy.
- */
-export const DIRECT_PROVIDER_MODE = IS_NATIVE;
 
 function divergenceDirective(level: DivergenceLevel): string {
   if (level === "grounded") {
@@ -217,97 +210,29 @@ function parseIdeaCards(
   return out;
 }
 
-async function callServerChat(params: {
+async function callDirectChat(params: {
   tuning: DeckTuningConfig;
-  openRouterSessionToken?: string | null;
   systemPrompt: string;
   userPrompt: string;
   expectJson: boolean;
+  signal?: AbortSignal;
 }): Promise<string> {
-  if (DIRECT_PROVIDER_MODE) {
-    return runDirectChat({
-      tuning: params.tuning,
-      keys: loadProviderKeys(),
-      systemPrompt: params.systemPrompt,
-      userPrompt: params.userPrompt,
-      expectJson: params.expectJson,
-    });
-  }
-
-  const headers: Record<string, string> = {
-    "Content-Type": "application/json",
-  };
-  if (
-    params.tuning.provider === "openrouter" &&
-    params.openRouterSessionToken
-  ) {
-    headers.Authorization = `Bearer ${params.openRouterSessionToken}`;
-  }
-
-  const response = await fetch("/api/ai/chat", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({
-      provider: params.tuning.provider,
-      openRouterModel: params.tuning.openRouterModel,
-      reasoningPreset: params.tuning.reasoningPreset,
-      systemPrompt: params.systemPrompt,
-      userPrompt: params.userPrompt,
-      expectJson: params.expectJson,
-    }),
+  return runDirectChat({
+    tuning: params.tuning,
+    keys: loadProviderKeys(),
+    systemPrompt: params.systemPrompt,
+    userPrompt: params.userPrompt,
+    expectJson: params.expectJson,
+    signal: params.signal,
   });
-  const data = (await response.json()) as { content?: string; error?: string };
-  if (!response.ok || data.error) {
-    throw new Error(data.error || `HTTP ${response.status}`);
-  }
-  return data.content || "";
-}
-
-export async function fetchOpenRouterAuthUrl(): Promise<{
-  url: string;
-  callbackBaseUrl: string;
-}> {
-  if (DIRECT_PROVIDER_MODE) {
-    throw new Error(
-      "OpenRouter sign-in needs the web server. In the app, paste an OpenRouter API key in Options instead."
-    );
-  }
-  const res = await fetch("/api/auth/openrouter/url");
-  if (!res.ok) {
-    throw new Error(`Could not start OpenRouter OAuth (HTTP ${res.status})`);
-  }
-  return (await res.json()) as { url: string; callbackBaseUrl: string };
-}
-
-export async function disconnectOpenRouter(
-  sessionToken: string | null
-): Promise<void> {
-  if (!sessionToken) return;
-  try {
-    await fetch("/api/auth/openrouter/disconnect", {
-      method: "POST",
-      headers: { Authorization: `Bearer ${sessionToken}` },
-    });
-  } catch {
-    // Ignore network errors during local disconnect
-  }
 }
 
 export async function fetchOpenRouterModels(): Promise<{
   featured: OpenRouterModelInfo[];
   models: OpenRouterModelInfo[];
+  live: boolean;
 }> {
-  if (DIRECT_PROVIDER_MODE) {
-    return fetchOpenRouterCatalogDirect();
-  }
-  const res = await fetch("/api/ai/models");
-  if (!res.ok) {
-    throw new Error(`Could not fetch OpenRouter models (HTTP ${res.status})`);
-  }
-  return (await res.json()) as {
-    featured: OpenRouterModelInfo[];
-    models: OpenRouterModelInfo[];
-  };
+  return fetchOpenRouterCatalogDirect();
 }
 
 export async function generateSeedIdeas(
@@ -316,7 +241,7 @@ export async function generateSeedIdeas(
   sessionConstraints: string | undefined,
   initialSkill: CreativeSkill | null,
   graveyard: GraveyardEntry[],
-  openRouterSessionToken?: string | null
+  signal?: AbortSignal
 ): Promise<IdeaCard[]> {
   const badge = initialSkill ? initialSkill.badge : "SEED";
   const accent = initialSkill ? initialSkill.accentColor : "#00F0FF";
@@ -336,12 +261,12 @@ export async function generateSeedIdeas(
     `Brainstorm Topic / Seed:\n${seedPrompt}\n\n` +
     `Return JSON object with key "ideas" containing ${count} distinct cards.`;
 
-  const raw = await callServerChat({
+  const raw = await callDirectChat({
     tuning,
-    openRouterSessionToken,
     systemPrompt: sys,
     userPrompt: user,
     expectJson: true,
+    signal,
   });
 
   return parseIdeaCards(raw, null, 0, badge, accent);
@@ -357,7 +282,7 @@ export async function branchFromCard(
   skill: CreativeSkill,
   graveyard: GraveyardEntry[],
   steeringNote?: string,
-  openRouterSessionToken?: string | null
+  signal?: AbortSignal
 ): Promise<IdeaCard[]> {
   const sys = buildBrainstormSystemPrompt(
     skill.systemInstruction,
@@ -402,12 +327,12 @@ export async function branchFromCard(
 
   user += `\nApply the skill [${skill.name}] and return JSON with ${skill.outputCount} distinct child branch cards.`;
 
-  const raw = await callServerChat({
+  const raw = await callDirectChat({
     tuning,
-    openRouterSessionToken,
     systemPrompt: sys,
     userPrompt: user,
     expectJson: true,
+    signal,
   });
 
   return parseIdeaCards(
@@ -426,7 +351,7 @@ export async function mashupCards(
   sessionSeed: string,
   sessionConstraints: string | undefined,
   graveyard: GraveyardEntry[],
-  openRouterSessionToken?: string | null
+  signal?: AbortSignal
 ): Promise<IdeaCard[]> {
   const lens =
     "Synthesize unexpected hybrid concepts by fusing the strongest mechanics of ALL selected cards into cohesive, non-obvious mashups. Do not merely list features side-by-side; create emergent synergy.";
@@ -448,12 +373,12 @@ export async function mashupCards(
   });
   user += "\nReturn JSON with 3 emergent hybrid mashup cards.";
 
-  const raw = await callServerChat({
+  const raw = await callDirectChat({
     tuning,
-    openRouterSessionToken,
     systemPrompt: sys,
     userPrompt: user,
     expectJson: true,
+    signal,
   });
 
   const anchor = selectedCards[0];
@@ -511,7 +436,7 @@ export async function sharpenSeedPrompt(
   rawSeed: string,
   sessionConstraints: string | undefined,
   graveyard: GraveyardEntry[],
-  openRouterSessionToken?: string | null
+  signal?: AbortSignal
 ): Promise<string> {
   let sys =
     "You tighten rough brainstorm ideas into razor-sharp, concrete 2-3 sentence creative briefs.\n" +
@@ -527,12 +452,12 @@ export async function sharpenSeedPrompt(
   sys +=
     '\nRespond ONLY with valid JSON: { "sharpened": "Your 2-3 sentence sharpened seed prompt." }';
 
-  const raw = await callServerChat({
+  const raw = await callDirectChat({
     tuning,
-    openRouterSessionToken,
     systemPrompt: sys,
     userPrompt: `Rough seed:\n${rawSeed.trim()}`,
     expectJson: true,
+    signal,
   });
 
   return parseSharpenedSeed(raw);
@@ -624,7 +549,7 @@ export async function synthesizeConvergenceBrief(
   sessionSeed: string,
   sessionConstraints: string | undefined,
   graveyard: GraveyardEntry[],
-  openRouterSessionToken?: string | null
+  signal?: AbortSignal
 ): Promise<SynthesizedBrief> {
   let sys =
     "You are NEURAL//DECK's Convergence Strategist. Your job is to turn messy divergent brainstorm finalists into one decisive, shippable direction.\n" +
@@ -661,12 +586,12 @@ export async function synthesizeConvergenceBrief(
     }
   });
 
-  const raw = await callServerChat({
+  const raw = await callDirectChat({
     tuning,
-    openRouterSessionToken,
     systemPrompt: sys,
     userPrompt: user,
     expectJson: true,
+    signal,
   });
 
   return parseConvergenceBrief(raw, format, starredCards);

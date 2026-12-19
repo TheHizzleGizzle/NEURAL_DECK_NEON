@@ -1,55 +1,32 @@
 import { defineConfig } from "vite";
 import react from "@vitejs/plugin-react";
 import tailwindcss from "@tailwindcss/vite";
-import { VitePWA } from "vite-plugin-pwa";
+import { execSync } from "node:child_process";
+import { readFileSync } from "node:fs";
+
+function getBuildSha(): string {
+  if (process.env.CF_PAGES_COMMIT_SHA) {
+    return process.env.CF_PAGES_COMMIT_SHA.slice(0, 7);
+  }
+  try {
+    return execSync("git rev-parse --short HEAD", { stdio: ["ignore", "pipe", "ignore"] })
+      .toString()
+      .trim();
+  } catch {
+    return "dev";
+  }
+}
+
+const pkg = JSON.parse(
+  readFileSync(new URL("./package.json", import.meta.url), "utf8")
+) as { version: string };
+const version = process.env.npm_package_version || pkg.version;
+const buildSha = getBuildSha();
 
 export default defineConfig({
-  plugins: [
-    react(),
-    tailwindcss(),
-    VitePWA({
-      registerType: "autoUpdate",
-      includeAssets: ["apple-touch-icon.png", "icon.svg"],
-      manifest: {
-        id: "/",
-        name: "NEURAL//DECK",
-        short_name: "NEURAL//DECK",
-        description:
-          "Pixel-art cyber deck app for AI-assisted brainstorming with branching idea cards, creative skill cartridges, splice mashups, convergence briefs, and an anti-pattern graveyard.",
-        theme_color: "#080A12",
-        background_color: "#080A12",
-        display: "standalone",
-        start_url: "/",
-        scope: "/",
-        icons: [
-          {
-            src: "/pwa-192x192.png",
-            sizes: "192x192",
-            type: "image/png",
-            purpose: "any",
-          },
-          {
-            src: "/pwa-512x512.png",
-            sizes: "512x512",
-            type: "image/png",
-            purpose: "any",
-          },
-          {
-            src: "/pwa-maskable-512x512.png",
-            sizes: "512x512",
-            type: "image/png",
-            purpose: "maskable",
-          },
-        ],
-      },
-      workbox: {
-        globPatterns: ["**/*.{js,css,html,ico,png,svg,woff,woff2}"],
-        navigateFallbackDenylist: [/^\/api\//, /^\/auth\//],
-        // Fonts are self-hosted via @fontsource and precached by globPatterns above.
-      },
-    }),
-  ],
-  server: {
-    hmr: false,
+  plugins: [react(), tailwindcss()],
+  define: {
+    __APP_VERSION__: JSON.stringify(version),
+    __BUILD_SHA__: JSON.stringify(buildSha),
   },
 });

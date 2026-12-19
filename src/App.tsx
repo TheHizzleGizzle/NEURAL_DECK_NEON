@@ -15,20 +15,27 @@ import type {
   UiPreferences,
 } from "./types/deck";
 import {
-  DIRECT_PROVIDER_MODE,
   branchFromCard,
-  disconnectOpenRouter,
-  fetchOpenRouterAuthUrl,
   fetchOpenRouterModels,
   generateSeedIdeas,
   mashupCards,
   sharpenSeedPrompt,
   synthesizeConvergenceBrief,
 } from "./ai/aiClient";
+import {
+  isAuthOrBillingError,
+  isRequestCancelledError,
+} from "./ai/directProviders";
+import {
+  formatActiveEngineLabel,
+  getGeminiPresetInfo,
+} from "./ai/modelConfig";
 import { FEATURED_OPENROUTER_MODELS } from "./ai/openRouterCatalog";
 import { IS_NATIVE, copyText, saveTextFile } from "./platform/native";
+import { BUILT_IN_SKILLS } from "./data/builtInSkills";
 import { generateId } from "./data/starterSession";
 import {
+  estimateLocalStorageBytes,
   getActiveSessionId,
   loadAllSkills,
   loadCustomSkills,
@@ -43,6 +50,12 @@ import {
   saveUiPreferences,
   setActiveSessionId,
 } from "./utils/storage";
+import {
+  detectInAppBrowser,
+  isStandaloneDisplayMode,
+} from "./utils/browserEnv";
+import { buildDiagnosticsReport, redactSecrets } from "./utils/diagnostics";
+import { reconcileStorageEvent } from "./utils/tabSync";
 import {
   banishCardSubtree,
   buildCardMetaMaps,
@@ -77,7 +90,6 @@ import { WorkstationRail } from "./components/WorkstationRail";
 import { BottomSheetShell } from "./components/BottomSheetShell";
 import { OptionsDialog } from "./components/OptionsDialog";
 import { CommandPaletteDialog } from "./components/CommandPaletteDialog";
-import { PWAInstallButton } from "./components/PWAInstallButton";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import {
   BanishDialog,
@@ -92,6 +104,7 @@ import {
   type BackupImportMode,
   type ParsedBackupPayload,
   mergeBackupData,
+  resolveImportedPreferences,
 } from "./utils/backupUtils";
 import {
   CHAOS_GREMLIN_SKILL,
@@ -156,11 +169,6 @@ export default function App() {
   );
   const [storageFull, setStorageFull] = useState(false);
 
-  // OpenRouter OAuth PKCE session token — held strictly in React memory (never localStorage)
-  const [openRouterSessionToken, setOpenRouterSessionToken] = useState<
-    string | null
-  >(null);
-  const [openRouterConnecting, setOpenRouterConnecting] = useState(false);
   const [openRouterModels, setOpenRouterModels] = useState<
     OpenRouterModelInfo[]
   >(FEATURED_OPENROUTER_MODELS);
@@ -168,24 +176,34 @@ export default function App() {
     FEATURED_OPENROUTER_MODELS
   );
   const modelsLoadedRef = useRef(false);
-  const oauthPopupRef = useRef<Window | null>(null);
-  const oauthExpectedOriginRef = useRef<string | null>(null);
-  const oauthPollRef = useRef<number | null>(null);
+  const modelsLoadingRef = useRef(false);
 
-  // Native app only: user's own provider API keys (persisted on-device, never exported).
+  // User's own provider API keys for direct BYOK calls (persisted locally, never exported).
   const [providerKeys, setProviderKeys] = useState<ProviderKeys>(() =>
     loadProviderKeys()
   );
+  const [keySaveFailed, setKeySaveFailed] = useState(false);
   const handleUpdateProviderKeys = (next: ProviderKeys) => {
     setProviderKeys(next);
-    saveProviderKeys(next);
+    const ok = saveProviderKeys(next);
+    setKeySaveFailed(!ok);
+    if (!ok) setStorageFull(true);
   };
-  const openRouterConnected = DIRECT_PROVIDER_MODE
-    ? Boolean(providerKeys.openRouterApiKey)
-    : Boolean(openRouterSessionToken);
-  const geminiReady = DIRECT_PROVIDER_MODE
-    ? Boolean(providerKeys.geminiApiKey)
-    : true;
+  const activeProviderHasKey =
+    tuning.provider === "openrouter"
+      ? Boolean(providerKeys.openRouterApiKey.trim())
+      : Boolean(providerKeys.geminiApiKey.trim());
+
+  const inAppBrowserName = useMemo(
+    () =>
+      !IS_NATIVE && typeof navigator !== "undefined"
+        ? detectInAppBrowser(navigator.userAgent)
+        : null,
+    []
+  );
+  const [inAppBannerDismissed, setInAppBannerDismissed] = useState(false);
+  const buildLabel = `${__APP_VERSION__} (${__BUILD_SHA__})`;
+  const [lastError, setLastError] = useState<string | null>(null);
 
   // Sync .dark class on <html> and <meta name="theme-color"> cleanly whenever theme changes
   useEffect(() => {
@@ -244,17 +262,24 @@ export default function App() {
   const [errorDialog, setErrorDialog] = useState<{
     code: string;
     details: string;
+    actionLabel?: string;
+    onAction?: () => void;
   } | null>(null);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
 
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
   const brandClicksRef = useRef<number[]>([]);
   const konamiBufferRef = useRef<string[]>([]);
   const burstTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const undoActionRef = useRef<UndoAction | null>(null);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const customSkillsRef = useRef<CreativeSkill[]>([]);
+  customSkillsRef.current = baseSkills.filter((s) => !s.builtIn);
 
   const speechSupported = useMemo(() => {
     if (typeof window === "undefined") return false;
@@ -273,10 +298,9 @@ export default function App() {
       if (burstTimerRef.current !== null) {
         window.clearTimeout(burstTimerRef.current);
       }
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-      }
       speechRecRef.current?.stop();
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
     };
   }, []);
 
@@ -378,6 +402,77 @@ export default function App() {
     setActiveTag(null);
   }, [activeSession?.id]);
 
+  // Cross-tab localStorage synchronization (PWA / web tabs; never writes back)
+  useEffect(() => {
+    if (IS_NATIVE) return;
+    const handleStorage = (e: StorageEvent) => {
+      if (e.storageArea && e.storageArea !== window.localStorage) return;
+      const patch = reconcileStorageEvent(
+        e.key,
+        e.newValue,
+        sessionsRef.current,
+        customSkillsRef.current
+      );
+      if (!patch) return;
+
+      if (patch.sessions && patch.sessions.length > 0) {
+        const nextSessions = patch.sessions;
+        const currentActiveId = activeSessionIdRef.current;
+        const prevActive = sessionsRef.current.find(
+          (s) => s.id === currentActiveId
+        );
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+
+        if (!nextSessions.some((s) => s.id === currentActiveId)) {
+          setActiveSessionIdState(nextSessions[0].id);
+          setSelectedMashupIds([]);
+          setFocusedCardId(null);
+        } else {
+          const updatedActive = nextSessions.find(
+            (s) => s.id === currentActiveId
+          );
+          if (
+            updatedActive &&
+            prevActive &&
+            updatedActive.seedPrompt !== prevActive.seedPrompt &&
+            document.activeElement !== seedTextareaRef.current
+          ) {
+            setSeedPromptInput(updatedActive.seedPrompt);
+          }
+        }
+      }
+
+      if (patch.customSkills) {
+        customSkillsRef.current = patch.customSkills;
+        const nextBaseSkills = [...BUILT_IN_SKILLS, ...patch.customSkills];
+        setBaseSkills(nextBaseSkills);
+        setActiveSkillId((curr) => {
+          if (curr === CHAOS_GREMLIN_SKILL.id) return curr;
+          return nextBaseSkills.some((s) => s.id === curr)
+            ? curr
+            : nextBaseSkills[0]?.id ?? "skill_diverge_10x";
+        });
+      }
+
+      if (patch.providerKeys) {
+        setProviderKeys(patch.providerKeys);
+        setKeySaveFailed(false);
+      }
+
+      if (patch.tuning) {
+        setTuning(patch.tuning);
+      }
+
+      if (patch.uiPrefs) {
+        setUiPrefs(patch.uiPrefs);
+      }
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
   const updateSessions = useCallback(
     (updater: (prev: BrainstormSession[]) => BrainstormSession[]) => {
       setSessions((prev) => {
@@ -477,131 +572,54 @@ export default function App() {
 
   // Fetch OpenRouter model catalog lazily when Options opens
   useEffect(() => {
-    if (!optionsOpen || modelsLoadedRef.current) return;
-    modelsLoadedRef.current = true;
+    if (!optionsOpen || modelsLoadedRef.current || modelsLoadingRef.current) return;
+    modelsLoadingRef.current = true;
     fetchOpenRouterModels()
       .then((res) => {
         if (res.featured.length > 0) setFeaturedModels(res.featured);
         if (res.models.length > 0) setOpenRouterModels(res.models);
+        if (res.live) {
+          modelsLoadedRef.current = true;
+        }
       })
       .catch(() => {
         // Keep curated fallback models on offline/network error
+      })
+      .finally(() => {
+        modelsLoadingRef.current = false;
       });
   }, [optionsOpen]);
 
-  // Listen for OpenRouter OAuth PKCE popup completion
-  useEffect(() => {
-    const clearOAuthFlow = () => {
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-        oauthPollRef.current = null;
-      }
-      oauthPopupRef.current = null;
-      oauthExpectedOriginRef.current = null;
-    };
-
-    const handleMessage = (event: MessageEvent) => {
-      if (
-        !oauthPopupRef.current ||
-        event.source !== oauthPopupRef.current ||
-        !oauthExpectedOriginRef.current ||
-        event.origin !== oauthExpectedOriginRef.current
-      ) {
-        return;
-      }
-
-      const data = event.data as
-        | { type?: string; sessionToken?: string; error?: string }
-        | undefined;
-      if (!data || typeof data !== "object") return;
-
-      if (
-        data.type === "OPENROUTER_OAUTH_SUCCESS" &&
-        typeof data.sessionToken === "string" &&
-        data.sessionToken.length > 0
-      ) {
-        clearOAuthFlow();
-        setOpenRouterSessionToken(data.sessionToken);
-        setOpenRouterConnecting(false);
-        setTuning((prev) => {
-          const next: DeckTuningConfig = { ...prev, provider: "openrouter" };
-          saveTuningConfig(next);
-          return next;
-        });
-        showToast("OpenRouter account connected for this session.");
-      } else if (data.type === "OPENROUTER_OAUTH_ERROR") {
-        clearOAuthFlow();
-        setOpenRouterConnecting(false);
-        setErrorDialog({
-          code: "OpenRouter OAuth",
-          details:
-            data.error || "Could not complete OpenRouter authorization.",
-        });
-      }
-    };
-
-    window.addEventListener("message", handleMessage);
-    return () => window.removeEventListener("message", handleMessage);
-  }, [showToast]);
-
-  const handleConnectOpenRouter = async () => {
-    setOpenRouterConnecting(true);
+  const handleCopyDiagnostics = async (): Promise<boolean> => {
+    const activeModel =
+      tuning.provider === "openrouter"
+        ? tuning.openRouterModel
+        : getGeminiPresetInfo(tuning.reasoningPreset).model;
+    const persistedKeys = loadProviderKeys();
+    const report = buildDiagnosticsReport({
+      appVersion: __APP_VERSION__,
+      buildSha: __BUILD_SHA__,
+      isNative: IS_NATIVE,
+      isStandalone: isStandaloneDisplayMode(),
+      inAppBrowser: inAppBrowserName,
+      isOnline: typeof navigator !== "undefined" ? navigator.onLine : true,
+      provider: tuning.provider,
+      activeModel,
+      hasGeminiKey: Boolean(persistedKeys.geminiApiKey),
+      hasOpenRouterKey: Boolean(persistedKeys.openRouterApiKey),
+      sessionCount: sessions.length,
+      storageApproxKb: Math.round(estimateLocalStorageBytes() / 1024),
+      storageFull,
+      lastError,
+    });
     try {
-      const { url, callbackBaseUrl } = await fetchOpenRouterAuthUrl();
-      oauthExpectedOriginRef.current = new URL(
-        callbackBaseUrl,
-        window.location.origin
-      ).origin;
-      const popup = window.open(
-        url,
-        "openrouter_oauth_popup",
-        "width=600,height=720"
-      );
-      if (!popup) {
-        oauthExpectedOriginRef.current = null;
-        setOpenRouterConnecting(false);
-        setErrorDialog({
-          code: "Popup Blocked",
-          details:
-            "Your browser blocked the OpenRouter sign-in popup. Please allow popups for this site and click Connect OpenRouter again.",
-        });
-        return;
-      }
-      oauthPopupRef.current = popup;
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-      }
-      // Reset connecting state if user closes popup manually
-      oauthPollRef.current = window.setInterval(() => {
-        if (popup.closed) {
-          if (oauthPollRef.current !== null) {
-            window.clearInterval(oauthPollRef.current);
-            oauthPollRef.current = null;
-          }
-          oauthPopupRef.current = null;
-          oauthExpectedOriginRef.current = null;
-          setOpenRouterConnecting(false);
-        }
-      }, 600);
-    } catch (err) {
-      oauthPopupRef.current = null;
-      oauthExpectedOriginRef.current = null;
-      setOpenRouterConnecting(false);
-      setErrorDialog({
-        code: "OpenRouter OAuth",
-        details:
-          err instanceof Error
-            ? err.message
-            : "Could not initialize OpenRouter OAuth.",
-      });
+      await copyText(report);
+      showToast("Copied diagnostics (no API keys included).");
+      return true;
+    } catch {
+      showToast("Clipboard unavailable.");
+      return false;
     }
-  };
-
-  const handleDisconnectOpenRouter = async () => {
-    const token = openRouterSessionToken;
-    setOpenRouterSessionToken(null);
-    await disconnectOpenRouter(token);
-    showToast("Disconnected OpenRouter session.");
   };
 
   const handleExportBackupJson = async () => {
@@ -645,6 +663,19 @@ export default function App() {
     setSessions(merged.sessions);
     setBaseSkills(loadAllSkills());
 
+    const resolvedPrefs = resolveImportedPreferences(
+      tuning,
+      uiPrefs,
+      payload,
+      mode
+    );
+    if (mode === "replace") {
+      setTuning(resolvedPrefs.tuning);
+      saveTuningConfig(resolvedPrefs.tuning);
+      setUiPrefs(resolvedPrefs.uiPrefs);
+      saveUiPreferences(resolvedPrefs.uiPrefs);
+    }
+
     if (
       mode === "replace" ||
       !merged.sessions.some((s) => s.id === activeSessionId)
@@ -655,6 +686,10 @@ export default function App() {
         setActiveSessionId(nextActive.id);
         setSelectedMashupIds([]);
         setFocusedCardId(null);
+        if (mode === "replace") {
+          setSeedPromptInput(nextActive.seedPrompt);
+          setPreviousSeedDraft(null);
+        }
       }
     }
 
@@ -847,11 +882,68 @@ export default function App() {
   );
 
   const isAnyAiBusy = Boolean(loadingMessage) || isSharpening || isSynthesizing;
+  const activeAiStatus =
+    loadingMessage ??
+    (isSharpening
+      ? "Sharpening seed prompt..."
+      : isSynthesizing
+      ? "Synthesizing decision brief..."
+      : null);
+
+  const ensureActiveProviderKey = useCallback((): boolean => {
+    if (activeProviderHasKey) return true;
+    setOptionsOpen(true);
+    showToast(
+      "Add a free Gemini key or OpenRouter key in Options to start generating ideas."
+    );
+    return false;
+  }, [activeProviderHasKey, showToast]);
+
+  const beginAiRequest = useCallback((): AbortSignal => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    return controller.signal;
+  }, []);
+
+  const cancelActiveAiRequest = useCallback(() => {
+    const controller = aiAbortRef.current;
+    aiAbortRef.current = null;
+    controller?.abort();
+  }, []);
+
+  const handleAiError = useCallback(
+    (code: string, err: unknown, fallbackMessage: string) => {
+      if (isRequestCancelledError(err)) {
+        showToast("AI request cancelled.");
+        return;
+      }
+      const rawDetails =
+        err instanceof Error && err.message ? err.message : fallbackMessage;
+      const details = redactSecrets(rawDetails);
+      setLastError(details);
+      setErrorDialog({
+        code,
+        details,
+        ...(isAuthOrBillingError(details)
+          ? {
+              actionLabel: "Open AI Setup",
+              onAction: () => {
+                setErrorDialog(null);
+                setOptionsOpen(true);
+              },
+            }
+          : {}),
+      });
+    },
+    [showToast]
+  );
 
   /* --- AI Operations --- */
 
   const sparkRootIdeas = async (overridePrompt?: string) => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     const seed = (overridePrompt ?? seedPromptInput).trim();
     if (!seed) {
       showToast("Enter a seed idea in the bottom dock first.");
@@ -869,6 +961,7 @@ export default function App() {
 
     const badge = activeSkill?.badge ?? "SEED";
     setLoadingMessage(`Sparking root ideas with [${badge}]...`);
+    const signal = beginAiRequest();
     try {
       const generated = await generateSeedIdeas(
         tuning,
@@ -876,8 +969,12 @@ export default function App() {
         targetConstraints,
         activeSkill,
         targetGraveyard,
-        openRouterSessionToken
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => ({
         ...s,
         seedPrompt: seed,
@@ -892,16 +989,18 @@ export default function App() {
         });
       }
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Unexpected AI request error";
-      setErrorDialog({ code: "Spark Failed", details });
+      handleAiError("Spark Failed", err, "Unexpected AI request error");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setLoadingMessage(null);
     }
   };
 
   const handleSharpenSeed = async () => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     const raw = seedPromptInput.trim();
     if (!raw) {
       showToast("Type a rough seed idea first to sharpen it.");
@@ -912,14 +1011,19 @@ export default function App() {
     const targetGraveyard = getActiveGraveyardEntries(activeSession);
 
     setIsSharpening(true);
+    const signal = beginAiRequest();
     try {
       const sharpened = await sharpenSeedPrompt(
         tuning,
         raw,
         targetConstraints,
         targetGraveyard,
-        openRouterSessionToken
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => ({ ...s, seedPrompt: sharpened }));
       if (activeSessionIdRef.current === targetSessionId) {
         setPreviousSeedDraft(raw);
@@ -927,10 +1031,11 @@ export default function App() {
       }
       showToast("Seed sharpened. Ready to spark.");
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Could not sharpen seed prompt";
-      setErrorDialog({ code: "Sharpen Failed", details });
+      handleAiError("Sharpen Failed", err, "Could not sharpen seed prompt");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setIsSharpening(false);
     }
   };
@@ -941,6 +1046,7 @@ export default function App() {
     steeringNote?: string
   ) => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     const targetSessionId = activeSession.id;
     const targetSeed = activeSession.seedPrompt;
     const targetConstraints = activeSession.sessionConstraints;
@@ -963,6 +1069,7 @@ export default function App() {
         ? `Branching "${parent.title}" with steering...`
         : `Branching "${parent.title}" via [${skill.badge}]...`
     );
+    const signal = beginAiRequest();
     try {
       const children = await branchFromCard(
         tuning,
@@ -974,8 +1081,12 @@ export default function App() {
         skill,
         targetGraveyard,
         steeringNote,
-        openRouterSessionToken
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => {
         const idx = s.cards.findIndex((c) => c.id === parent.id);
         const nextCards = [...s.cards];
@@ -997,16 +1108,18 @@ export default function App() {
         setActiveTag(null);
       }
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Unexpected AI request error";
-      setErrorDialog({ code: "Branch Failed", details });
+      handleAiError("Branch Failed", err, "Unexpected AI request error");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setLoadingMessage(null);
     }
   };
 
   const executeMashup = async () => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     if (selectedMashupIds.length < 2) {
       showToast("Select at least 2 idea cards with [+ Splice] to fuse them.");
       return;
@@ -1025,6 +1138,7 @@ export default function App() {
     if (selectedCards.length < 2) return;
 
     setLoadingMessage(`Splicing ${selectedCards.length} ideas into hybrids...`);
+    const signal = beginAiRequest();
     try {
       const hybrids = await mashupCards(
         tuning,
@@ -1032,8 +1146,12 @@ export default function App() {
         targetSeed,
         targetConstraints,
         targetGraveyard,
-        openRouterSessionToken
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       const anchor = selectedCards[0];
       updateSessionById(targetSessionId, (s) => {
         const nextCards = s.cards.map((c) =>
@@ -1059,16 +1177,18 @@ export default function App() {
         setActiveTag(null);
       }
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Unexpected AI request error";
-      setErrorDialog({ code: "Splice Failed", details });
+      handleAiError("Splice Failed", err, "Unexpected AI request error");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setLoadingMessage(null);
     }
   };
 
   const handleSynthesizeBrief = async (format: BriefFormat) => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     if (starredCards.length === 0) {
       showToast("Star at least one idea card first.");
       return;
@@ -1080,6 +1200,7 @@ export default function App() {
     const targetGraveyard = getActiveGraveyardEntries(activeSession);
 
     setIsSynthesizing(true);
+    const signal = beginAiRequest();
     try {
       const brief = await synthesizeConvergenceBrief(
         tuning,
@@ -1088,15 +1209,20 @@ export default function App() {
         targetSeed,
         targetConstraints,
         targetGraveyard,
-        openRouterSessionToken
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => ({ ...s, brief }));
       showToast("Decision brief synthesized.");
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Could not synthesize brief";
-      setErrorDialog({ code: "Synthesis Failed", details });
+      handleAiError("Synthesis Failed", err, "Could not synthesize brief");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setIsSynthesizing(false);
     }
   };
@@ -1678,6 +1804,7 @@ export default function App() {
       onUpdateRatings={handleUpdateRatings}
       onToggleStar={handleToggleStar}
       onSynthesizeBrief={handleSynthesizeBrief}
+      onCancelSynthesize={cancelActiveAiRequest}
       onClearBrief={() => updateActiveSession((s) => ({ ...s, brief: null }))}
       onCopyBrief={handleCopyBrief}
       onToggleGraveMute={handleToggleGraveMute}
@@ -1786,18 +1913,39 @@ export default function App() {
               <span>⌘K</span>
             </button>
 
-            {/* In-App PWA Install Button (auto-hides in standalone mode) */}
-            {!IS_NATIVE && <PWAInstallButton compact />}
-
             {/* Dedicated Options Button (AI Engine, Theme, Display, PWA, Backup) */}
             <button
               type="button"
               onClick={() => setOptionsOpen(true)}
-              aria-label="Open Deck Options"
-              className="px-chip-idle flex h-[30px] cursor-pointer items-center gap-[5px] px-[8px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110 sm:h-[32px] sm:px-[10px]"
+              aria-label={
+                activeProviderHasKey
+                  ? "Open Deck Options"
+                  : "Open Deck Options — API key needed"
+              }
+              title={
+                activeProviderHasKey
+                  ? "Deck Options"
+                  : "Open Deck Options — API key needed"
+              }
+              className={`px-chip-idle relative flex h-[30px] cursor-pointer items-center gap-[5px] px-[8px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110 sm:h-[32px] sm:px-[10px] ${
+                !activeProviderHasKey ? "border-[var(--deck-amber)]" : ""
+              }`}
             >
-              <PxSlidersIcon size={13} color="var(--deck-green)" />
+              <PxSlidersIcon
+                size={13}
+                color={
+                  activeProviderHasKey
+                    ? "var(--deck-green)"
+                    : "var(--deck-amber)"
+                }
+              />
               <span className="hidden sm:inline">Options</span>
+              {!activeProviderHasKey && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-[3px] -right-[3px] h-[8px] w-[8px] border border-[var(--deck-panel)] bg-[var(--deck-amber)]"
+                />
+              )}
             </button>
 
             {/* Export Markdown Button */}
@@ -1812,6 +1960,26 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* Dismissible In-App Browser Guidance Banner */}
+        {!IS_NATIVE && inAppBrowserName && !inAppBannerDismissed && (
+          <div
+            role="status"
+            className="flex shrink-0 items-center justify-between gap-[8px] border-x-2 border-b-2 border-[var(--deck-amber)] bg-[var(--deck-amber-bg)] px-[12px] py-[7px] lg:border-2"
+          >
+            <span className="min-w-0 flex-1 text-[12px] leading-[1.4] font-medium text-[var(--deck-text)]">
+              {`Opened in ${inAppBrowserName} — tap ⋮ → Open in Chrome to install the app and keep your saved keys.`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setInAppBannerDismissed(true)}
+              aria-label="Dismiss in-app browser notice"
+              className="px-chip-idle px-touch-ctrl h-[28px] shrink-0 cursor-pointer px-[9px] font-mono text-[10px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* WORKSTATION BODY: 2-Column Split on Desktop, Single Column on Mobile */}
         <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_390px] lg:gap-[12px] xl:grid-cols-[minmax(0,1fr)_420px]">
@@ -1917,16 +2085,23 @@ export default function App() {
             </div>
 
             {/* Active AI Loading Banner */}
-            {loadingMessage && (
+            {activeAiStatus && (
               <div
                 role="status"
                 aria-live="polite"
                 className="flex shrink-0 items-center gap-[8px] border-b border-[var(--deck-cyan)]/30 bg-[var(--deck-cyan-soft)] px-[12px] py-[7px]"
               >
                 <span className="h-[12px] w-[12px] shrink-0 animate-spin border-2 border-[var(--deck-cyan)] border-t-transparent" />
-                <span className="truncate font-mono text-[11px] font-bold text-[var(--deck-cyan)]">
-                  {loadingMessage}
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-bold text-[var(--deck-cyan)]">
+                  {activeAiStatus}
                 </span>
+                <button
+                  type="button"
+                  onClick={cancelActiveAiRequest}
+                  className="px-grave-badge px-touch-ctrl h-[26px] shrink-0 cursor-pointer px-[9px] font-mono text-[10px] font-bold whitespace-nowrap text-[var(--deck-crimson)] hover:brightness-110"
+                >
+                  Cancel
+                </button>
               </div>
             )}
 
@@ -2064,27 +2239,26 @@ export default function App() {
               </div>
             )}
 
-            {/* Native app: prompt for an API key before the first AI call */}
-            {DIRECT_PROVIDER_MODE &&
-              (tuning.provider === "openrouter" ? !openRouterConnected : !geminiReady) && (
-                <div
-                  role="status"
-                  className="flex shrink-0 items-center gap-[8px] border-t border-[var(--deck-amber)]/40 bg-[var(--deck-panel-alt)] px-[12px] py-[8px]"
+            {/* Prompt for an API key before the first AI call */}
+            {!activeProviderHasKey && (
+              <div
+                role="status"
+                className="flex shrink-0 items-center gap-[8px] border-t border-[var(--deck-amber)]/40 bg-[var(--deck-panel-alt)] px-[12px] py-[8px]"
+              >
+                <span className="flex-1 text-[12px] leading-[1.4] text-[var(--deck-text)]">
+                  {tuning.provider === "openrouter"
+                    ? "Add your OpenRouter API key to start sparking ideas."
+                    : "Add your Gemini API key to start sparking ideas."}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setOptionsOpen(true)}
+                  className="px-chip-active h-[32px] shrink-0 cursor-pointer px-[10px] font-mono text-[11px] font-bold whitespace-nowrap"
                 >
-                  <span className="flex-1 text-[12px] leading-[1.4] text-[var(--deck-text)]">
-                    {tuning.provider === "openrouter"
-                      ? "Add your OpenRouter API key to start sparking ideas."
-                      : "Add your Gemini API key to start sparking ideas."}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setOptionsOpen(true)}
-                    className="px-chip-active h-[32px] shrink-0 cursor-pointer px-[10px] font-mono text-[11px] font-bold whitespace-nowrap"
-                  >
-                    Add Key
-                  </button>
-                </div>
-              )}
+                  Add Key
+                </button>
+              </div>
+            )}
 
             {/* BOTTOM SEED DOCK */}
             <footer className="shrink-0 border-t-2 border-[var(--deck-border)] bg-[var(--deck-panel)] px-[12px] pt-0 pb-[8px]">
@@ -2237,15 +2411,7 @@ export default function App() {
                 )}
 
                 <div className="hidden flex-1 truncate text-right font-mono text-[10px] text-[var(--deck-text-faint)] sm:block">
-                  {tuning.provider === "openrouter"
-                    ? openRouterConnected
-                      ? tuning.openRouterModel.split("/").pop()
-                      : DIRECT_PROVIDER_MODE
-                      ? "OpenRouter (Add key in Options)"
-                      : "OpenRouter (Connect in Options)"
-                    : geminiReady
-                    ? `Gemini 4 · ${tuning.divergence}`
-                    : "Gemini (Add key in Options)"}
+                  {formatActiveEngineLabel(tuning, providerKeys)}
                 </div>
 
                 {/* Primary CTA: Spark Ideas */}
@@ -2333,19 +2499,18 @@ export default function App() {
         onClose={() => setOptionsOpen(false)}
         prefs={uiPrefs}
         tuning={tuning}
-        openRouterConnected={openRouterConnected}
-        directProviderMode={DIRECT_PROVIDER_MODE}
         providerKeys={providerKeys}
+        keySaveFailed={keySaveFailed}
+        inAppBrowserName={inAppBrowserName}
+        buildLabel={buildLabel}
         onUpdateProviderKeys={handleUpdateProviderKeys}
-        openRouterConnecting={openRouterConnecting}
         openRouterModels={openRouterModels}
         featuredModels={featuredModels}
-        onConnectOpenRouter={handleConnectOpenRouter}
-        onDisconnectOpenRouter={handleDisconnectOpenRouter}
         onUpdatePrefs={handleUpdatePrefs}
         onUpdateTuning={handleUpdateTuning}
         onExportBackupJson={() => void handleExportBackupJson()}
         onImportBackupJson={handleImportBackupJson}
+        onCopyDiagnostics={handleCopyDiagnostics}
       />
 
       {/* COMMAND DECK PALETTE (Ctrl/Cmd+K) */}

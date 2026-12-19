@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import type { IdeaCard } from "../types/deck";
+import * as aiClient from "./aiClient";
 import { parseConvergenceBrief, parseSharpenedSeed } from "./aiClient";
 
 const sampleCard: IdeaCard = {
@@ -46,4 +47,13 @@ test("parseSharpenedSeed extracts sharpened field and rejects mismatched JSON sh
     () => parseSharpenedSeed('{"unexpected": 123}'),
     /unexpected JSON shape/
   );
+});
+
+test("aiClient exposes unified direct transport with zero proxy or OAuth exports", () => {
+  const exported = aiClient as Record<string, unknown>;
+  assert.equal("DIRECT_PROVIDER_MODE" in exported, false);
+  assert.equal("fetchOpenRouterAuthUrl" in exported, false);
+  assert.equal("disconnectOpenRouter" in exported, false);
+  assert.equal(typeof aiClient.fetchOpenRouterModels, "function");
+  assert.equal(typeof aiClient.generateSeedIdeas, "function");
 });
