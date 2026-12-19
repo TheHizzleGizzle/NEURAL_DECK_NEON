@@ -140,6 +140,84 @@ test("runDirectChat honors AbortSignal cancellation without retrying or throwing
   assert.equal(calls, 1);
 });
 
+test("timeouts and provider aborted errors are NOT misclassified as AiRequestCancelledError", async (t) => {
+  // Provider error containing 'aborted'
+  const abortedMsgErr = new Error("Request aborted by server");
+  assert.equal(isRequestCancelledError(abortedMsgErr), false);
+
+  const timeoutErr = new DOMException("The operation timed out", "TimeoutError");
+  assert.equal(isRequestCancelledError(timeoutErr), false);
+
+  // Cancellation during retry backoff cancels immediately
+  const originalFetch = globalThis.fetch;
+  let attempts = 0;
+  const controller = new AbortController();
+  globalThis.fetch = (async () => {
+    attempts += 1;
+    if (attempts === 1) {
+      // Trigger abort while it's in retry backoff
+      setTimeout(() => controller.abort(), 20);
+      return new Response("Service Unavailable", { status: 503 });
+    }
+    return new Response(JSON.stringify({ choices: [{ message: { content: "ok" } }] }), { status: 200 });
+  }) as typeof fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  const pending = runDirectChat({
+    tuning: baseTuning,
+    keys: { geminiApiKey: "", openRouterApiKey: "sk-or-v1-test123" },
+    systemPrompt: "sys",
+    userPrompt: "hello",
+    expectJson: false,
+    signal: controller.signal,
+  });
+
+  await assert.rejects(pending, (err: unknown) => {
+    assert.ok(err instanceof AiRequestCancelledError);
+    assert.equal(isRequestCancelledError(err), true);
+    return true;
+  });
+  assert.equal(attempts, 1);
+});
+
+test("redactSecrets fully redacts Bearer tokens with +, /, =, and url-safe chars", () => {
+  const errMsg = formatProviderError(
+    new Error("Authorization failed: Bearer ya29.a0AfH6_bA+xyz/123== and Bearer token:xyz%20~val"),
+    "openrouter"
+  );
+  assert.doesNotMatch(errMsg, /ya29|xyz|123/);
+  assert.match(errMsg, /Bearer \[REDACTED\]/);
+});
+
+test("Gemini HTTP 400 JSON error with API_KEY_INVALID maps to Options > AI Engine guidance", () => {
+  const geminiError = new Error(
+    JSON.stringify({
+      error: {
+        code: 400,
+        message: "API key not valid. Please pass a valid API key.",
+        status: "INVALID_ARGUMENT",
+        details: [{ reason: "API_KEY_INVALID" }],
+      },
+    })
+  );
+
+  const formatted = formatProviderError(geminiError, "gemini");
+  assert.match(formatted, /Options > AI Engine/i);
+  assert.match(formatted, /Invalid or unauthorized Gemini API key/i);
+  assert.equal(isAuthOrBillingError(formatted), true);
+  assert.equal(isAuthOrBillingError(geminiError.message), true);
+});
+
+test("formatProviderError handles raw rate limit message and is idempotent on already formatted messages", () => {
+  const rawRate = formatProviderError(new Error("HTTP 429: Rate limit reached for model"), "openrouter");
+  assert.match(rawRate, /AI provider rate limit reached/i);
+
+  const twice = formatProviderError(new Error(rawRate), "openrouter");
+  assert.equal(twice, rawRate);
+});
+
 test("fetchOpenRouterCatalogDirect reports live=false on network error and live=true on success", async (t) => {
   const originalFetch = globalThis.fetch;
   t.after(() => {

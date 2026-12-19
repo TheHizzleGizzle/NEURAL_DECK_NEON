@@ -38,8 +38,7 @@ export function isRequestCancelledError(err: unknown): boolean {
     return (
       err.name === "AiRequestCancelledError" ||
       err.name === "AbortError" ||
-      err.message === "Request was cancelled" ||
-      err.message.includes("aborted")
+      err.message === "Request was cancelled"
     );
   }
   return false;
@@ -49,6 +48,8 @@ export function isAuthOrBillingError(message: string): boolean {
   const lower = message.toLowerCase();
   return (
     lower.includes("invalid api key") ||
+    lower.includes("api key not valid") ||
+    lower.includes("api key expired") ||
     lower.includes("options > ai engine") ||
     lower.includes("insufficient credits") ||
     lower.includes("free auto") ||
@@ -79,7 +80,7 @@ function redactSecrets(text: string): string {
   return text
     .replace(/AIza[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
     .replace(/sk-or-[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer [REDACTED]");
+    .replace(/(Bearer\s+)\S+/gi, "$1[REDACTED]");
 }
 
 export function formatProviderError(err: unknown, provider?: AiProvider): string {
@@ -90,17 +91,28 @@ export function formatProviderError(err: unknown, provider?: AiProvider): string
   const raw =
     err instanceof Error && err.message ? err.message : "Unexpected AI request error";
   let extracted = raw;
+  let statusReason = "";
 
   // SDK errors often embed the provider's JSON error body in the message.
   const start = raw.indexOf("{");
   if (start !== -1) {
     try {
       const parsed = JSON.parse(raw.slice(start)) as {
-        error?: { code?: number; message?: string; status?: string };
+        error?: {
+          code?: number;
+          message?: string;
+          status?: string;
+          details?: Array<{ reason?: string }>;
+        };
       };
       if (parsed?.error?.message) {
         const code = parsed.error.code ? `HTTP ${parsed.error.code}: ` : "";
         extracted = `${code}${parsed.error.message}`;
+        const reasons = (parsed.error.details || [])
+          .map((d) => d.reason)
+          .filter(Boolean)
+          .join(" ");
+        statusReason = `${parsed.error.status || ""} ${reasons}`.trim();
       }
     } catch {
       // Not JSON; fall through to the raw message
@@ -108,17 +120,19 @@ export function formatProviderError(err: unknown, provider?: AiProvider): string
   }
 
   const scrubbed = redactSecrets(extracted);
-  const lower = scrubbed.toLowerCase();
 
   // If already formatted, keep it safe/idempotent
   if (
-    lower.includes("options > ai engine") ||
-    lower.includes("free auto") ||
-    lower.includes("rate limit reached") ||
-    lower.includes("unable to reach")
+    scrubbed.startsWith("Invalid or unauthorized ") ||
+    scrubbed.startsWith("Insufficient OpenRouter credits.") ||
+    scrubbed.startsWith("AI provider rate limit reached ") ||
+    scrubbed.startsWith("Unable to reach AI provider.") ||
+    scrubbed.toLowerCase().includes("options > ai engine")
   ) {
     return scrubbed;
   }
+
+  const lower = `${scrubbed} ${statusReason}`.toLowerCase();
 
   // 401 / 403 / invalid key
   if (
@@ -126,7 +140,9 @@ export function formatProviderError(err: unknown, provider?: AiProvider): string
     lower.includes("403") ||
     lower.includes("api_key_invalid") ||
     lower.includes("permission_denied") ||
-    lower.includes("invalid api key")
+    lower.includes("invalid api key") ||
+    lower.includes("api key not valid") ||
+    lower.includes("api key expired")
   ) {
     const provName = provider === "openrouter" ? "OpenRouter" : "Gemini";
     return `Invalid or unauthorized ${provName} API key. Please check your key in Options > AI Engine. (${scrubbed})`;
@@ -199,7 +215,10 @@ export async function runDirectChat(params: DirectChatParams): Promise<string> {
     }
     return await runGeminiDirect(key, params.tuning.reasoningPreset, params);
   } catch (err) {
-    if (isRequestCancelledError(err)) {
+    if (err instanceof AiRequestCancelledError) {
+      throw err;
+    }
+    if (params.signal?.aborted && isRequestCancelledError(err)) {
       throw new AiRequestCancelledError();
     }
     throw new Error(formatProviderError(err, params.tuning.provider));
@@ -242,35 +261,36 @@ async function runGeminiDirect(
   params: DirectChatParams
 ): Promise<string> {
   const { model, thinkingLevel } = getGeminiPresetInfo(preset);
-  const ai = new GoogleGenAI({ apiKey, httpOptions: { timeout: REQUEST_TIMEOUT_MS } });
-
-  let combinedSignal: AbortSignal;
-  if (params.signal) {
-    combinedSignal = AbortSignal.any([
-      params.signal,
-      AbortSignal.timeout(REQUEST_TIMEOUT_MS),
-    ]);
-  } else {
-    combinedSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  }
-
-  const config: {
-    systemInstruction?: string;
-    responseMimeType?: string;
-    thinkingConfig: { thinkingLevel: (typeof ThinkingLevel)[keyof typeof ThinkingLevel] };
-    abortSignal?: AbortSignal;
-  } = {
-    thinkingConfig: { thinkingLevel: ThinkingLevel[thinkingLevel] },
-    abortSignal: combinedSignal,
-  };
-  if (params.systemPrompt.trim()) config.systemInstruction = params.systemPrompt;
-  if (params.expectJson) config.responseMimeType = "application/json";
+  const ai = new GoogleGenAI({ apiKey });
 
   let lastErr: unknown;
   for (let attempt = 0; attempt < 3; attempt++) {
     if (params.signal?.aborted) {
       throw new AiRequestCancelledError();
     }
+
+    let combinedSignal: AbortSignal;
+    if (params.signal) {
+      combinedSignal = AbortSignal.any([
+        params.signal,
+        AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      ]);
+    } else {
+      combinedSignal = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+    }
+
+    const config: {
+      systemInstruction?: string;
+      responseMimeType?: string;
+      thinkingConfig: { thinkingLevel: (typeof ThinkingLevel)[keyof typeof ThinkingLevel] };
+      abortSignal?: AbortSignal;
+    } = {
+      thinkingConfig: { thinkingLevel: ThinkingLevel[thinkingLevel] },
+      abortSignal: combinedSignal,
+    };
+    if (params.systemPrompt.trim()) config.systemInstruction = params.systemPrompt;
+    if (params.expectJson) config.responseMimeType = "application/json";
+
     try {
       const response = await ai.models.generateContent({
         model,
@@ -281,8 +301,18 @@ async function runGeminiDirect(
       if (!text) throw new Error("Empty response from Gemini.");
       return text;
     } catch (err) {
-      if (params.signal?.aborted || isRequestCancelledError(err)) {
+      if (params.signal?.aborted || err instanceof AiRequestCancelledError) {
         throw new AiRequestCancelledError();
+      }
+      if (
+        !params.signal?.aborted &&
+        err instanceof DOMException &&
+        (err.name === "TimeoutError" || err.name === "AbortError")
+      ) {
+        throw new Error(
+          `Request timed out after ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s.`,
+          { cause: err }
+        );
       }
       lastErr = err;
       if (attempt < 2 && isRetryableError(err)) {
@@ -403,7 +433,7 @@ async function runOpenRouterDirect(
       }
       return content;
     } catch (err) {
-      if (params.signal?.aborted || isRequestCancelledError(err)) {
+      if (params.signal?.aborted || err instanceof AiRequestCancelledError) {
         throw new AiRequestCancelledError();
       }
       lastErr = err;
