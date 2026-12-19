@@ -20,6 +20,7 @@ import {
   OPENROUTER_MODEL_ID_RE,
   RETIRED_OPENROUTER_MODELS,
 } from "./openRouterCatalog";
+import { redactSecrets } from "../utils/diagnostics";
 
 const REQUEST_TIMEOUT_MS = 150_000; // deep-thinking calls can be slow on mobile networks
 const CATALOG_TIMEOUT_MS = 8_000;
@@ -73,14 +74,6 @@ export function isRetryableError(err: unknown): boolean {
     msg.includes("Failed to fetch") ||
     msg.includes("NetworkError")
   );
-}
-
-/** Redact sensitive API keys and authorization headers from error messages. */
-function redactSecrets(text: string): string {
-  return text
-    .replace(/AIza[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
-    .replace(/sk-or-[A-Za-z0-9_-]{8,}/g, "[REDACTED]")
-    .replace(/(Bearer\s+)\S+/gi, "$1[REDACTED]");
 }
 
 export function formatProviderError(err: unknown, provider?: AiProvider): string {
