@@ -10,6 +10,7 @@ import type {
   ReasoningPreset,
   SynthesizedBrief,
 } from "../types/deck";
+import { GEMINI_PRESETS } from "../ai/modelConfig";
 import { classifyQuadrant } from "../utils/treeUtils";
 import {
   PxSkullIcon,
@@ -60,10 +61,26 @@ const REASONING_OPTIONS: Array<{
   id: ReasoningPreset;
   label: string;
   desc: string;
+  tooltip: string;
 }> = [
-  { id: "fast", label: "Fast", desc: "Quick rapid-fire drafts" },
-  { id: "balanced", label: "Balanced", desc: "Default Gemini 4 depth" },
-  { id: "deep", label: "Deep", desc: "Max strategic reasoning" },
+  {
+    id: "fast",
+    label: "Fast",
+    desc: GEMINI_PRESETS.fast.label,
+    tooltip: GEMINI_PRESETS.fast.shortDesc,
+  },
+  {
+    id: "balanced",
+    label: "Balanced",
+    desc: GEMINI_PRESETS.balanced.label,
+    tooltip: GEMINI_PRESETS.balanced.shortDesc,
+  },
+  {
+    id: "deep",
+    label: "Deep",
+    desc: GEMINI_PRESETS.deep.label,
+    tooltip: GEMINI_PRESETS.deep.shortDesc,
+  },
 ];
 
 function quadrantVarColor(
@@ -679,6 +696,7 @@ export const WorkstationRail: React.FC<WorkstationRailProps> = ({
                       <button
                         key={opt.id}
                         type="button"
+                        title={opt.tooltip}
                         onClick={() =>
                           onUpdateTuning({ ...tuning, reasoningPreset: opt.id })
                         }

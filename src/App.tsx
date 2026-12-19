@@ -15,20 +15,22 @@ import type {
   UiPreferences,
 } from "./types/deck";
 import {
-  DIRECT_PROVIDER_MODE,
   branchFromCard,
-  disconnectOpenRouter,
-  fetchOpenRouterAuthUrl,
   fetchOpenRouterModels,
   generateSeedIdeas,
   mashupCards,
   sharpenSeedPrompt,
   synthesizeConvergenceBrief,
 } from "./ai/aiClient";
+import {
+  formatActiveEngineLabel,
+  getGeminiPresetInfo,
+} from "./ai/modelConfig";
 import { FEATURED_OPENROUTER_MODELS } from "./ai/openRouterCatalog";
 import { IS_NATIVE, copyText, saveTextFile } from "./platform/native";
 import { generateId } from "./data/starterSession";
 import {
+  estimateLocalStorageBytes,
   getActiveSessionId,
   loadAllSkills,
   loadCustomSkills,
@@ -43,6 +45,11 @@ import {
   saveUiPreferences,
   setActiveSessionId,
 } from "./utils/storage";
+import {
+  detectInAppBrowser,
+  isStandaloneDisplayMode,
+} from "./utils/browserEnv";
+import { buildDiagnosticsReport, redactSecrets } from "./utils/diagnostics";
 import {
   banishCardSubtree,
   buildCardMetaMaps,
@@ -77,7 +84,6 @@ import { WorkstationRail } from "./components/WorkstationRail";
 import { BottomSheetShell } from "./components/BottomSheetShell";
 import { OptionsDialog } from "./components/OptionsDialog";
 import { CommandPaletteDialog } from "./components/CommandPaletteDialog";
-import { PWAInstallButton } from "./components/PWAInstallButton";
 import { OfflineIndicator } from "./components/OfflineIndicator";
 import {
   BanishDialog,
@@ -156,11 +162,6 @@ export default function App() {
   );
   const [storageFull, setStorageFull] = useState(false);
 
-  // OpenRouter OAuth PKCE session token — held strictly in React memory (never localStorage)
-  const [openRouterSessionToken, setOpenRouterSessionToken] = useState<
-    string | null
-  >(null);
-  const [openRouterConnecting, setOpenRouterConnecting] = useState(false);
   const [openRouterModels, setOpenRouterModels] = useState<
     OpenRouterModelInfo[]
   >(FEATURED_OPENROUTER_MODELS);
@@ -168,24 +169,33 @@ export default function App() {
     FEATURED_OPENROUTER_MODELS
   );
   const modelsLoadedRef = useRef(false);
-  const oauthPopupRef = useRef<Window | null>(null);
-  const oauthExpectedOriginRef = useRef<string | null>(null);
-  const oauthPollRef = useRef<number | null>(null);
+  const modelsLoadingRef = useRef(false);
 
-  // Native app only: user's own provider API keys (persisted on-device, never exported).
+  // User's own provider API keys for direct BYOK calls (persisted locally, never exported).
   const [providerKeys, setProviderKeys] = useState<ProviderKeys>(() =>
     loadProviderKeys()
   );
+  const [keySaveFailed, setKeySaveFailed] = useState(false);
   const handleUpdateProviderKeys = (next: ProviderKeys) => {
     setProviderKeys(next);
-    saveProviderKeys(next);
+    const ok = saveProviderKeys(next);
+    setKeySaveFailed(!ok);
+    if (!ok) setStorageFull(true);
   };
-  const openRouterConnected = DIRECT_PROVIDER_MODE
-    ? Boolean(providerKeys.openRouterApiKey)
-    : Boolean(openRouterSessionToken);
-  const geminiReady = DIRECT_PROVIDER_MODE
-    ? Boolean(providerKeys.geminiApiKey)
-    : true;
+  const hasActiveProviderKey =
+    tuning.provider === "openrouter"
+      ? Boolean(providerKeys.openRouterApiKey.trim())
+      : Boolean(providerKeys.geminiApiKey.trim());
+
+  const inAppBrowserName = useMemo(
+    () =>
+      !IS_NATIVE && typeof navigator !== "undefined"
+        ? detectInAppBrowser(navigator.userAgent)
+        : null,
+    []
+  );
+  const buildLabel = `${__APP_VERSION__} (${__BUILD_SHA__})`;
+  const [lastError, setLastError] = useState<string | null>(null);
 
   // Sync .dark class on <html> and <meta name="theme-color"> cleanly whenever theme changes
   useEffect(() => {
@@ -272,9 +282,6 @@ export default function App() {
       }
       if (burstTimerRef.current !== null) {
         window.clearTimeout(burstTimerRef.current);
-      }
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
       }
       speechRecRef.current?.stop();
     };
@@ -477,131 +484,51 @@ export default function App() {
 
   // Fetch OpenRouter model catalog lazily when Options opens
   useEffect(() => {
-    if (!optionsOpen || modelsLoadedRef.current) return;
-    modelsLoadedRef.current = true;
+    if (!optionsOpen || modelsLoadedRef.current || modelsLoadingRef.current) return;
+    modelsLoadingRef.current = true;
     fetchOpenRouterModels()
       .then((res) => {
         if (res.featured.length > 0) setFeaturedModels(res.featured);
         if (res.models.length > 0) setOpenRouterModels(res.models);
+        if (res.live) {
+          modelsLoadedRef.current = true;
+        }
       })
       .catch(() => {
         // Keep curated fallback models on offline/network error
+      })
+      .finally(() => {
+        modelsLoadingRef.current = false;
       });
   }, [optionsOpen]);
 
-  // Listen for OpenRouter OAuth PKCE popup completion
-  useEffect(() => {
-    const clearOAuthFlow = () => {
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-        oauthPollRef.current = null;
-      }
-      oauthPopupRef.current = null;
-      oauthExpectedOriginRef.current = null;
-    };
-
-    const handleMessage = (event: MessageEvent) => {
-      if (
-        !oauthPopupRef.current ||
-        event.source !== oauthPopupRef.current ||
-        !oauthExpectedOriginRef.current ||
-        event.origin !== oauthExpectedOriginRef.current
-      ) {
-        return;
-      }
-
-      const data = event.data as
-        | { type?: string; sessionToken?: string; error?: string }
-        | undefined;
-      if (!data || typeof data !== "object") return;
-
-      if (
-        data.type === "OPENROUTER_OAUTH_SUCCESS" &&
-        typeof data.sessionToken === "string" &&
-        data.sessionToken.length > 0
-      ) {
-        clearOAuthFlow();
-        setOpenRouterSessionToken(data.sessionToken);
-        setOpenRouterConnecting(false);
-        setTuning((prev) => {
-          const next: DeckTuningConfig = { ...prev, provider: "openrouter" };
-          saveTuningConfig(next);
-          return next;
-        });
-        showToast("OpenRouter account connected for this session.");
-      } else if (data.type === "OPENROUTER_OAUTH_ERROR") {
-        clearOAuthFlow();
-        setOpenRouterConnecting(false);
-        setErrorDialog({
-          code: "OpenRouter OAuth",
-          details:
-            data.error || "Could not complete OpenRouter authorization.",
-        });
-      }
-    };
-
-    window.addEventListener("message", handleMessage);
-    return () => window.removeEventListener("message", handleMessage);
-  }, [showToast]);
-
-  const handleConnectOpenRouter = async () => {
-    setOpenRouterConnecting(true);
+  const handleCopyDiagnostics = async () => {
+    const activeModel =
+      tuning.provider === "openrouter"
+        ? tuning.openRouterModel
+        : getGeminiPresetInfo(tuning.reasoningPreset).model;
+    const report = buildDiagnosticsReport({
+      appVersion: __APP_VERSION__,
+      buildSha: __BUILD_SHA__,
+      isNative: IS_NATIVE,
+      isStandalone: isStandaloneDisplayMode(),
+      inAppBrowser: inAppBrowserName,
+      isOnline: typeof navigator !== "undefined" ? navigator.onLine : true,
+      provider: tuning.provider,
+      activeModel,
+      hasGeminiKey: Boolean(providerKeys.geminiApiKey.trim()),
+      hasOpenRouterKey: Boolean(providerKeys.openRouterApiKey.trim()),
+      sessionCount: sessions.length,
+      storageApproxKb: Math.round(estimateLocalStorageBytes() / 1024),
+      storageFull,
+      lastError,
+    });
     try {
-      const { url, callbackBaseUrl } = await fetchOpenRouterAuthUrl();
-      oauthExpectedOriginRef.current = new URL(
-        callbackBaseUrl,
-        window.location.origin
-      ).origin;
-      const popup = window.open(
-        url,
-        "openrouter_oauth_popup",
-        "width=600,height=720"
-      );
-      if (!popup) {
-        oauthExpectedOriginRef.current = null;
-        setOpenRouterConnecting(false);
-        setErrorDialog({
-          code: "Popup Blocked",
-          details:
-            "Your browser blocked the OpenRouter sign-in popup. Please allow popups for this site and click Connect OpenRouter again.",
-        });
-        return;
-      }
-      oauthPopupRef.current = popup;
-      if (oauthPollRef.current !== null) {
-        window.clearInterval(oauthPollRef.current);
-      }
-      // Reset connecting state if user closes popup manually
-      oauthPollRef.current = window.setInterval(() => {
-        if (popup.closed) {
-          if (oauthPollRef.current !== null) {
-            window.clearInterval(oauthPollRef.current);
-            oauthPollRef.current = null;
-          }
-          oauthPopupRef.current = null;
-          oauthExpectedOriginRef.current = null;
-          setOpenRouterConnecting(false);
-        }
-      }, 600);
-    } catch (err) {
-      oauthPopupRef.current = null;
-      oauthExpectedOriginRef.current = null;
-      setOpenRouterConnecting(false);
-      setErrorDialog({
-        code: "OpenRouter OAuth",
-        details:
-          err instanceof Error
-            ? err.message
-            : "Could not initialize OpenRouter OAuth.",
-      });
+      await copyText(report);
+      showToast("Copied diagnostics (no API keys included).");
+    } catch {
+      showToast("Clipboard unavailable.");
     }
-  };
-
-  const handleDisconnectOpenRouter = async () => {
-    const token = openRouterSessionToken;
-    setOpenRouterSessionToken(null);
-    await disconnectOpenRouter(token);
-    showToast("Disconnected OpenRouter session.");
   };
 
   const handleExportBackupJson = async () => {
@@ -875,8 +802,7 @@ export default function App() {
         seed,
         targetConstraints,
         activeSkill,
-        targetGraveyard,
-        openRouterSessionToken
+        targetGraveyard
       );
       updateSessionById(targetSessionId, (s) => ({
         ...s,
@@ -894,6 +820,7 @@ export default function App() {
     } catch (err) {
       const details =
         err instanceof Error ? err.message : "Unexpected AI request error";
+      setLastError(redactSecrets(details));
       setErrorDialog({ code: "Spark Failed", details });
     } finally {
       setLoadingMessage(null);
@@ -917,8 +844,7 @@ export default function App() {
         tuning,
         raw,
         targetConstraints,
-        targetGraveyard,
-        openRouterSessionToken
+        targetGraveyard
       );
       updateSessionById(targetSessionId, (s) => ({ ...s, seedPrompt: sharpened }));
       if (activeSessionIdRef.current === targetSessionId) {
@@ -929,6 +855,7 @@ export default function App() {
     } catch (err) {
       const details =
         err instanceof Error ? err.message : "Could not sharpen seed prompt";
+      setLastError(redactSecrets(details));
       setErrorDialog({ code: "Sharpen Failed", details });
     } finally {
       setIsSharpening(false);
@@ -973,8 +900,7 @@ export default function App() {
         targetConstraints,
         skill,
         targetGraveyard,
-        steeringNote,
-        openRouterSessionToken
+        steeringNote
       );
       updateSessionById(targetSessionId, (s) => {
         const idx = s.cards.findIndex((c) => c.id === parent.id);
@@ -999,6 +925,7 @@ export default function App() {
     } catch (err) {
       const details =
         err instanceof Error ? err.message : "Unexpected AI request error";
+      setLastError(redactSecrets(details));
       setErrorDialog({ code: "Branch Failed", details });
     } finally {
       setLoadingMessage(null);
@@ -1031,8 +958,7 @@ export default function App() {
         selectedCards,
         targetSeed,
         targetConstraints,
-        targetGraveyard,
-        openRouterSessionToken
+        targetGraveyard
       );
       const anchor = selectedCards[0];
       updateSessionById(targetSessionId, (s) => {
@@ -1061,6 +987,7 @@ export default function App() {
     } catch (err) {
       const details =
         err instanceof Error ? err.message : "Unexpected AI request error";
+      setLastError(redactSecrets(details));
       setErrorDialog({ code: "Splice Failed", details });
     } finally {
       setLoadingMessage(null);
@@ -1087,14 +1014,14 @@ export default function App() {
         targetFinalists,
         targetSeed,
         targetConstraints,
-        targetGraveyard,
-        openRouterSessionToken
+        targetGraveyard
       );
       updateSessionById(targetSessionId, (s) => ({ ...s, brief }));
       showToast("Decision brief synthesized.");
     } catch (err) {
       const details =
         err instanceof Error ? err.message : "Could not synthesize brief";
+      setLastError(redactSecrets(details));
       setErrorDialog({ code: "Synthesis Failed", details });
     } finally {
       setIsSynthesizing(false);
@@ -1786,9 +1713,6 @@ export default function App() {
               <span>⌘K</span>
             </button>
 
-            {/* In-App PWA Install Button (auto-hides in standalone mode) */}
-            {!IS_NATIVE && <PWAInstallButton compact />}
-
             {/* Dedicated Options Button (AI Engine, Theme, Display, PWA, Backup) */}
             <button
               type="button"
@@ -2064,27 +1988,26 @@ export default function App() {
               </div>
             )}
 
-            {/* Native app: prompt for an API key before the first AI call */}
-            {DIRECT_PROVIDER_MODE &&
-              (tuning.provider === "openrouter" ? !openRouterConnected : !geminiReady) && (
-                <div
-                  role="status"
-                  className="flex shrink-0 items-center gap-[8px] border-t border-[var(--deck-amber)]/40 bg-[var(--deck-panel-alt)] px-[12px] py-[8px]"
+            {/* Prompt for an API key before the first AI call */}
+            {!hasActiveProviderKey && (
+              <div
+                role="status"
+                className="flex shrink-0 items-center gap-[8px] border-t border-[var(--deck-amber)]/40 bg-[var(--deck-panel-alt)] px-[12px] py-[8px]"
+              >
+                <span className="flex-1 text-[12px] leading-[1.4] text-[var(--deck-text)]">
+                  {tuning.provider === "openrouter"
+                    ? "Add your OpenRouter API key to start sparking ideas."
+                    : "Add your Gemini API key to start sparking ideas."}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setOptionsOpen(true)}
+                  className="px-chip-active h-[32px] shrink-0 cursor-pointer px-[10px] font-mono text-[11px] font-bold whitespace-nowrap"
                 >
-                  <span className="flex-1 text-[12px] leading-[1.4] text-[var(--deck-text)]">
-                    {tuning.provider === "openrouter"
-                      ? "Add your OpenRouter API key to start sparking ideas."
-                      : "Add your Gemini API key to start sparking ideas."}
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setOptionsOpen(true)}
-                    className="px-chip-active h-[32px] shrink-0 cursor-pointer px-[10px] font-mono text-[11px] font-bold whitespace-nowrap"
-                  >
-                    Add Key
-                  </button>
-                </div>
-              )}
+                  Add Key
+                </button>
+              </div>
+            )}
 
             {/* BOTTOM SEED DOCK */}
             <footer className="shrink-0 border-t-2 border-[var(--deck-border)] bg-[var(--deck-panel)] px-[12px] pt-0 pb-[8px]">
@@ -2237,15 +2160,7 @@ export default function App() {
                 )}
 
                 <div className="hidden flex-1 truncate text-right font-mono text-[10px] text-[var(--deck-text-faint)] sm:block">
-                  {tuning.provider === "openrouter"
-                    ? openRouterConnected
-                      ? tuning.openRouterModel.split("/").pop()
-                      : DIRECT_PROVIDER_MODE
-                      ? "OpenRouter (Add key in Options)"
-                      : "OpenRouter (Connect in Options)"
-                    : geminiReady
-                    ? `Gemini 4 · ${tuning.divergence}`
-                    : "Gemini (Add key in Options)"}
+                  {formatActiveEngineLabel(tuning, providerKeys)}
                 </div>
 
                 {/* Primary CTA: Spark Ideas */}
@@ -2333,19 +2248,18 @@ export default function App() {
         onClose={() => setOptionsOpen(false)}
         prefs={uiPrefs}
         tuning={tuning}
-        openRouterConnected={openRouterConnected}
-        directProviderMode={DIRECT_PROVIDER_MODE}
         providerKeys={providerKeys}
+        keySaveFailed={keySaveFailed}
+        inAppBrowserName={inAppBrowserName}
+        buildLabel={buildLabel}
         onUpdateProviderKeys={handleUpdateProviderKeys}
-        openRouterConnecting={openRouterConnecting}
         openRouterModels={openRouterModels}
         featuredModels={featuredModels}
-        onConnectOpenRouter={handleConnectOpenRouter}
-        onDisconnectOpenRouter={handleDisconnectOpenRouter}
         onUpdatePrefs={handleUpdatePrefs}
         onUpdateTuning={handleUpdateTuning}
         onExportBackupJson={() => void handleExportBackupJson()}
         onImportBackupJson={handleImportBackupJson}
+        onCopyDiagnostics={() => void handleCopyDiagnostics()}
       />
 
       {/* COMMAND DECK PALETTE (Ctrl/Cmd+K) */}

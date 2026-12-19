@@ -1,9 +1,9 @@
 import { Capacitor } from "@capacitor/core";
 
 /**
- * True when running inside the Capacitor Android/iOS shell (the APK).
- * There is no Express server on device, so native builds talk to AI
- * providers directly with the user's own API keys.
+ * True when running inside the Capacitor Android/iOS native shell (the APK).
+ * Used to select native plugins (file share sheet, clipboard, hardware back
+ * button) and hide browser-only PWA install guidance.
  */
 export const IS_NATIVE = Capacitor.isNativePlatform();
 
