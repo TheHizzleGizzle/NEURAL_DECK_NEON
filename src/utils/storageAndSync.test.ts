@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
+  ACTIVE_SESSION_KEY,
+  CORRUPT_SESSIONS_BACKUP_KEY,
   CUSTOM_SKILLS_KEY,
   PROVIDER_KEYS_KEY,
   SESSIONS_KEY,
@@ -8,6 +10,7 @@ import {
   UI_PREFS_KEY,
   getDefaultTuning,
   loadProviderKeys,
+  loadSessions,
   loadTuningConfig,
   saveProviderKeys,
   estimateLocalStorageBytes,
@@ -276,4 +279,100 @@ test("buildDiagnosticsReport redacts echoed keys and emits only boolean key pres
   assert.doesNotMatch(report, /AIzaSySecretLeak/);
   assert.doesNotMatch(report, /sk-or-v1-leakedmodelkey99/);
   assert.match(report, /\[REDACTED\]/);
+});
+
+function makeLegacyDemoSession(): BrainstormSession {
+  return {
+    id: "legacy-demo-id",
+    title: "AMBIENT_FOCUS_OS",
+    seedPrompt:
+      "Design a mobile tool that helps deep thinkers enter flow state without gamified streak guilt.",
+    sessionConstraints:
+      "Solo indie build, privacy-first local storage, delivers value in under 15 seconds without onboarding.",
+    updatedAt: 1000,
+    brief: null,
+    cards: [
+      { id: "c1", parentId: null, depth: 0, title: "Acoustic Bio-Rhythm Cockpit", summary: "s", rationale: "r", skillBadge: "SEED", accentColor: "#00F0FF", tags: [], starred: true, collapsed: false, createdAt: 1000 },
+      { id: "c2", parentId: "c1", depth: 1, title: "Zero-UI Lockscreen Cartridge", summary: "s", rationale: "r", skillBadge: "SCAMPER", accentColor: "#FF2E93", tags: [], starred: true, collapsed: false, createdAt: 1000 },
+      { id: "c3", parentId: "c1", depth: 1, title: "Multiplayer Ghost Co-Working", summary: "s", rationale: "r", skillBadge: "ANALOGY", accentColor: "#A855F7", tags: [], starred: false, collapsed: false, createdAt: 1000 },
+      { id: "c4", parentId: null, depth: 0, title: "Context-Snapshot Parking Lot", summary: "s", rationale: "r", skillBadge: "1ST_PRINC", accentColor: "#39FF88", tags: [], starred: false, collapsed: false, createdAt: 1000 },
+    ],
+    graveyard: [
+      {
+        id: "g1",
+        reasonTag: "TOO_CLICHE",
+        antiPatternRule: "No streaks",
+        activeInPrompts: true,
+        banishedAt: 1000,
+        archivedCard: { id: "r1", parentId: null, depth: 0, title: "Daily Flame Streak Leaderboard", summary: "s", rationale: "r", skillBadge: "SEED", accentColor: "#FF3864", tags: [], starred: false, collapsed: false, createdAt: 1000 },
+      },
+    ],
+  };
+}
+
+test("loadSessions returns a blank unused SESSION_01 on empty storage", (t) => {
+  const mock = installMockStorage();
+  t.after(mock.restore);
+
+  const sessions = loadSessions();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].title, "SESSION_01");
+  assert.equal(sessions[0].seedPrompt, "");
+  assert.equal(sessions[0].sessionConstraints, "");
+  assert.deepEqual(sessions[0].cards, []);
+  assert.deepEqual(sessions[0].graveyard, []);
+  assert.equal(sessions[0].brief, null);
+  assert.equal(mock.store.get(ACTIVE_SESSION_KEY), sessions[0].id);
+});
+
+test("loadSessions replaces untouched legacy AMBIENT_FOCUS_OS demo session without corrupt backup", (t) => {
+  const mock = installMockStorage();
+  t.after(mock.restore);
+
+  mock.store.set(SESSIONS_KEY, JSON.stringify([makeLegacyDemoSession()]));
+  mock.store.set(ACTIVE_SESSION_KEY, "legacy-demo-id");
+
+  const sessions = loadSessions();
+  assert.equal(sessions.length, 1);
+  assert.equal(sessions[0].title, "SESSION_01");
+  assert.equal(sessions[0].seedPrompt, "");
+  assert.deepEqual(sessions[0].cards, []);
+  assert.deepEqual(sessions[0].graveyard, []);
+  assert.equal(mock.store.get(ACTIVE_SESSION_KEY), sessions[0].id);
+  assert.equal(mock.store.has(CORRUPT_SESSIONS_BACKUP_KEY), false);
+
+  const persisted = JSON.parse(mock.store.get(SESSIONS_KEY) ?? "[]") as BrainstormSession[];
+  assert.equal(persisted[0]?.title, "SESSION_01");
+  assert.equal(persisted[0]?.cards.length, 0);
+});
+
+test("loadSessions preserves modified legacy sessions and user-created sessions", (t) => {
+  const mock = installMockStorage();
+  t.after(mock.restore);
+
+  const modifiedSeed = { ...makeLegacyDemoSession(), seedPrompt: "Custom user seed" };
+  mock.store.set(SESSIONS_KEY, JSON.stringify([modifiedSeed]));
+  assert.equal(loadSessions()[0].title, "AMBIENT_FOCUS_OS");
+  assert.equal(loadSessions()[0].seedPrompt, "Custom user seed");
+
+  const extraCard = makeLegacyDemoSession();
+  extraCard.cards.push({
+    id: "c5",
+    parentId: null,
+    depth: 0,
+    title: "User Added Card",
+    summary: "s",
+    rationale: "r",
+    skillBadge: "MANUAL",
+    accentColor: "#00F0FF",
+    tags: [],
+    starred: false,
+    collapsed: false,
+    createdAt: 2000,
+  });
+  mock.store.set(SESSIONS_KEY, JSON.stringify([extraCard]));
+  assert.equal(loadSessions()[0].cards.length, 5);
+
+  mock.store.set(SESSIONS_KEY, JSON.stringify([makeLegacyDemoSession(), makeSession("s2", "USER_DECK", 2000)]));
+  assert.equal(loadSessions().length, 2);
 });

@@ -8,7 +8,10 @@ import type {
   UiPreferences,
 } from "../types/deck";
 import { BUILT_IN_SKILLS } from "../data/builtInSkills";
-import { createStarterSession } from "../data/starterSession";
+import {
+  createStarterSession,
+  isLegacyDemoSessionList,
+} from "../data/starterSession";
 import {
   DEFAULT_OPENROUTER_MODEL,
   RETIRED_OPENROUTER_MODELS,
@@ -219,6 +222,12 @@ export function loadSessions(): BrainstormSession[] {
     if (raw) {
       const parsed = JSON.parse(raw) as BrainstormSession[];
       if (Array.isArray(parsed) && parsed.length > 0) {
+        if (isLegacyDemoSessionList(parsed)) {
+          const fresh = createStarterSession();
+          saveSessions([fresh]);
+          setActiveSessionId(fresh.id);
+          return [fresh];
+        }
         return parsed;
       }
     }
