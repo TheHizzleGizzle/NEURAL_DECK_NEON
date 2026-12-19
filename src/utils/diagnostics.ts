@@ -52,8 +52,8 @@ export function buildDiagnosticsReport(input: DiagnosticsInput): string {
     `sessions: ${input.sessionCount}`,
     `storageApproxKb: ${input.storageApproxKb}`,
     `storageFull: ${input.storageFull}`,
-    `lastError: ${input.lastError ? redactSecrets(input.lastError) : "none"}`,
+    `lastError: ${input.lastError || "none"}`,
   ];
 
-  return lines.join("\n");
+  return redactSecrets(lines.join("\n"));
 }

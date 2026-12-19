@@ -82,7 +82,19 @@ export function reconcileStorageEvent(
       if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
         return null;
       }
-      const raw = parsed as Partial<ProviderKeys>;
+      const raw = parsed as Record<string, unknown>;
+      const hasGemini = "geminiApiKey" in raw && raw.geminiApiKey !== undefined;
+      const hasOpenRouter =
+        "openRouterApiKey" in raw && raw.openRouterApiKey !== undefined;
+      if (hasGemini && typeof raw.geminiApiKey !== "string") {
+        return null;
+      }
+      if (hasOpenRouter && typeof raw.openRouterApiKey !== "string") {
+        return null;
+      }
+      if (!hasGemini && !hasOpenRouter) {
+        return null;
+      }
       return {
         providerKeys: {
           geminiApiKey:

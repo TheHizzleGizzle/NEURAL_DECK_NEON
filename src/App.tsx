@@ -590,11 +590,12 @@ export default function App() {
       });
   }, [optionsOpen]);
 
-  const handleCopyDiagnostics = async () => {
+  const handleCopyDiagnostics = async (): Promise<boolean> => {
     const activeModel =
       tuning.provider === "openrouter"
         ? tuning.openRouterModel
         : getGeminiPresetInfo(tuning.reasoningPreset).model;
+    const persistedKeys = loadProviderKeys();
     const report = buildDiagnosticsReport({
       appVersion: __APP_VERSION__,
       buildSha: __BUILD_SHA__,
@@ -604,8 +605,8 @@ export default function App() {
       isOnline: typeof navigator !== "undefined" ? navigator.onLine : true,
       provider: tuning.provider,
       activeModel,
-      hasGeminiKey: Boolean(providerKeys.geminiApiKey.trim()),
-      hasOpenRouterKey: Boolean(providerKeys.openRouterApiKey.trim()),
+      hasGeminiKey: Boolean(persistedKeys.geminiApiKey),
+      hasOpenRouterKey: Boolean(persistedKeys.openRouterApiKey),
       sessionCount: sessions.length,
       storageApproxKb: Math.round(estimateLocalStorageBytes() / 1024),
       storageFull,
@@ -614,8 +615,10 @@ export default function App() {
     try {
       await copyText(report);
       showToast("Copied diagnostics (no API keys included).");
+      return true;
     } catch {
       showToast("Clipboard unavailable.");
+      return false;
     }
   };
 
@@ -2507,7 +2510,7 @@ export default function App() {
         onUpdateTuning={handleUpdateTuning}
         onExportBackupJson={() => void handleExportBackupJson()}
         onImportBackupJson={handleImportBackupJson}
-        onCopyDiagnostics={() => void handleCopyDiagnostics()}
+        onCopyDiagnostics={handleCopyDiagnostics}
       />
 
       {/* COMMAND DECK PALETTE (Ctrl/Cmd+K) */}

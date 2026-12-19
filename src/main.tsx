@@ -14,16 +14,23 @@ import App from "./App";
 import { IS_NATIVE } from "./platform/native";
 
 if (!IS_NATIVE) {
-  navigator.serviceWorker?.getRegistrations().then((regs) => {
-    for (const reg of regs) {
-      void reg.unregister();
-    }
-  });
+  navigator.serviceWorker
+    ?.getRegistrations()
+    .then((regs) => {
+      for (const reg of regs) {
+        void reg.unregister();
+      }
+    })
+    .catch(() => {});
 
   window.addEventListener("vite:preloadError", () => {
-    if (!sessionStorage.getItem("neural_deck_preload_reload_v1")) {
-      sessionStorage.setItem("neural_deck_preload_reload_v1", "1");
-      window.location.reload();
+    try {
+      if (!sessionStorage.getItem("neural_deck_preload_reload_v1")) {
+        sessionStorage.setItem("neural_deck_preload_reload_v1", "1");
+        window.location.reload();
+      }
+    } catch {
+      // Ignore SecurityError / unavailable sessionStorage without looping reloads
     }
   });
 

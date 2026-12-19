@@ -32,6 +32,13 @@ export class AiRequestCancelledError extends Error {
   }
 }
 
+function isTimeoutOrAbortError(err: unknown): boolean {
+  return (
+    (err instanceof DOMException || err instanceof Error) &&
+    (err.name === "TimeoutError" || err.name === "AbortError")
+  );
+}
+
 export function isRequestCancelledError(err: unknown): boolean {
   if (err instanceof AiRequestCancelledError) return true;
   if (err instanceof DOMException && err.name === "AbortError") return true;
@@ -65,9 +72,9 @@ export function isAuthOrBillingError(message: string): boolean {
 export function isRetryableError(err: unknown): boolean {
   if (isRequestCancelledError(err)) return false;
   const msg = err instanceof Error ? err.message : String(err);
-  if (msg.includes("429")) return false;
+  if (/\b429\b/.test(msg)) return false;
   return (
-    msg.includes("503") ||
+    /\b503\b/.test(msg) ||
     msg.includes("UNAVAILABLE") ||
     msg.includes("ECONNRESET") ||
     msg.includes("ETIMEDOUT") ||
@@ -77,7 +84,7 @@ export function isRetryableError(err: unknown): boolean {
 }
 
 export function formatProviderError(err: unknown, provider?: AiProvider): string {
-  if (isRequestCancelledError(err)) {
+  if (err instanceof AiRequestCancelledError) {
     return "Request was cancelled";
   }
 
@@ -129,25 +136,29 @@ export function formatProviderError(err: unknown, provider?: AiProvider): string
 
   // 401 / 403 / invalid key
   if (
-    lower.includes("401") ||
-    lower.includes("403") ||
+    /\b(?:401|403)\b/.test(lower) ||
     lower.includes("api_key_invalid") ||
     lower.includes("permission_denied") ||
     lower.includes("invalid api key") ||
     lower.includes("api key not valid") ||
     lower.includes("api key expired")
   ) {
-    const provName = provider === "openrouter" ? "OpenRouter" : "Gemini";
+    const provName =
+      provider === "openrouter"
+        ? "OpenRouter"
+        : provider === "gemini"
+        ? "Gemini"
+        : "AI provider";
     return `Invalid or unauthorized ${provName} API key. Please check your key in Options > AI Engine. (${scrubbed})`;
   }
 
   // 402 / insufficient credits
-  if (lower.includes("402") || lower.includes("insufficient credits")) {
+  if (/\b402\b/.test(lower) || lower.includes("insufficient credits")) {
     return `Insufficient OpenRouter credits. Top up at openrouter.ai/credits or switch to "OpenRouter · Free Auto" in Options > AI Engine. (${scrubbed})`;
   }
 
   // 429 / resource exhausted
-  if (lower.includes("429") || lower.includes("resource_exhausted")) {
+  if (/\b429\b/.test(lower) || lower.includes("resource_exhausted")) {
     return `AI provider rate limit reached (HTTP 429). Please wait a moment before retrying or switch models in Options. (${scrubbed})`;
   }
 
@@ -297,11 +308,7 @@ async function runGeminiDirect(
       if (params.signal?.aborted || err instanceof AiRequestCancelledError) {
         throw new AiRequestCancelledError();
       }
-      if (
-        !params.signal?.aborted &&
-        err instanceof DOMException &&
-        (err.name === "TimeoutError" || err.name === "AbortError")
-      ) {
+      if (!params.signal?.aborted && isTimeoutOrAbortError(err)) {
         throw new Error(
           `Request timed out after ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s.`,
           { cause: err }
@@ -340,13 +347,10 @@ async function fetchWithTimeout(
   try {
     return await fetch(url, { ...init, signal: combinedSignal });
   } catch (err) {
-    if (callerSignal?.aborted || (err instanceof DOMException && err.name === "AbortError" && callerSignal?.aborted)) {
+    if (callerSignal?.aborted) {
       throw new AiRequestCancelledError();
     }
-    if (
-      err instanceof DOMException &&
-      (err.name === "TimeoutError" || err.name === "AbortError")
-    ) {
+    if (isTimeoutOrAbortError(err)) {
       throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s.`, {
         cause: err,
       });
@@ -428,6 +432,12 @@ async function runOpenRouterDirect(
     } catch (err) {
       if (params.signal?.aborted || err instanceof AiRequestCancelledError) {
         throw new AiRequestCancelledError();
+      }
+      if (!params.signal?.aborted && isTimeoutOrAbortError(err)) {
+        throw new Error(
+          `Request timed out after ${Math.round(REQUEST_TIMEOUT_MS / 1000)}s.`,
+          { cause: err }
+        );
       }
       lastErr = err;
       if (attempt < 2 && isRetryableError(err)) {

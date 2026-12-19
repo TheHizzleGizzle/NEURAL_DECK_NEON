@@ -49,6 +49,20 @@ test("Gemini presets use gemini-3.5-flash-lite for fast and format active engine
     ),
     "Gemini (Add key in Options)"
   );
+  assert.equal(
+    formatActiveEngineLabel(
+      { ...baseTuning, provider: "openrouter", openRouterModel: "google/gemini-2.5-flash" },
+      { geminiApiKey: "", openRouterApiKey: "sk-or-v1-test123" }
+    ),
+    "OpenRouter · Free Auto · balanced"
+  );
+  assert.equal(
+    formatActiveEngineLabel(
+      { ...baseTuning, provider: "openrouter", openRouterModel: "" },
+      { geminiApiKey: "", openRouterApiKey: "sk-or-v1-test123" }
+    ),
+    "OpenRouter · Free Auto · balanced"
+  );
 });
 
 test("getKeyPrefixWarning flags swapped Gemini and OpenRouter keys only", () => {
@@ -104,6 +118,20 @@ test("429 is never retried, auth/402/network errors map to plain English, and ec
 
   const netMsg = formatProviderError(new TypeError("Failed to fetch"), "openrouter");
   assert.match(netMsg, /internet connection|reach/i);
+
+  // Word-boundary status checks must not misclassify embedded digits (e.g. request_id=940281, 14290ms)
+  const reqIdMsg = formatProviderError(new Error("Upstream failure request_id=940281"), "openrouter");
+  assert.equal(reqIdMsg, "Upstream failure request_id=940281");
+  assert.doesNotMatch(reqIdMsg, /credits|HTTP 402/i);
+
+  const latencyMsg = formatProviderError(new Error("Gateway hiccup after 14290ms"), "gemini");
+  assert.equal(latencyMsg, "Gateway hiccup after 14290ms");
+  assert.doesNotMatch(latencyMsg, /rate limit|HTTP 429/i);
+  assert.equal(isRetryableError(new Error("UNAVAILABLE after 14290ms")), true);
+  assert.equal(isRetryableError(new Error("Failed with code 95031")), false);
+
+  const unknownProvAuth = formatProviderError(new Error("HTTP 401 Unauthorized"));
+  assert.match(unknownProvAuth, /Invalid or unauthorized AI provider API key/);
 });
 
 test("runDirectChat honors AbortSignal cancellation without retrying or throwing raw errors", async (t) => {
@@ -239,4 +267,50 @@ test("fetchOpenRouterCatalogDirect reports live=false on network error and live=
   const live = await fetchOpenRouterCatalogDirect();
   assert.equal(live.live, true);
   assert.ok(live.models.some((m) => m.id === "demo/free-one:free" && m.isFree));
+});
+
+test("TimeoutError or non-user AbortError during OpenRouter resp.text() rejects as timeout, not cancellation", async (t) => {
+  const originalFetch = globalThis.fetch;
+  t.after(() => {
+    globalThis.fetch = originalFetch;
+  });
+
+  // Non-user AbortError passed directly to formatProviderError must not be rewritten to "Request was cancelled"
+  assert.notEqual(
+    formatProviderError(new DOMException("Aborted by transport", "AbortError"), "openrouter"),
+    "Request was cancelled"
+  );
+
+  for (const bodyErr of [
+    new DOMException("Body stream timed out", "TimeoutError"),
+    new DOMException("Body stream aborted", "AbortError"),
+  ]) {
+    globalThis.fetch = (async () =>
+      ({
+        ok: true,
+        status: 200,
+        text: async () => {
+          throw bodyErr;
+        },
+      }) as unknown as Response) as typeof fetch;
+
+    const controller = new AbortController();
+    await assert.rejects(
+      runDirectChat({
+        tuning: baseTuning,
+        keys: { geminiApiKey: "", openRouterApiKey: "sk-or-v1-test123" },
+        systemPrompt: "sys",
+        userPrompt: "hello",
+        expectJson: false,
+        signal: controller.signal,
+      }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.equal(err instanceof AiRequestCancelledError, false);
+        assert.equal(isRequestCancelledError(err), false);
+        assert.match(err.message, /Request timed out after \d+s\./);
+        return true;
+      }
+    );
+  }
 });

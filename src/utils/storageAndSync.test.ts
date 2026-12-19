@@ -11,8 +11,6 @@ import {
   loadTuningConfig,
   saveProviderKeys,
   estimateLocalStorageBytes,
-  sanitizeTuningConfig,
-  sanitizeUiPreferences,
 } from "./storage";
 import { reconcileStorageEvent } from "./tabSync";
 import { detectInAppBrowser, isMobileChromium, isStandaloneDisplayMode } from "./browserEnv";
@@ -36,12 +34,21 @@ function installMockStorage(options?: { failOnSet?: boolean }) {
       store.set(k, v);
     },
   } as Storage;
-  const prev = globalThis.localStorage;
-  Object.defineProperty(globalThis, "localStorage", { value: mock, configurable: true });
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    value: mock,
+    configurable: true,
+    writable: true,
+  });
   return {
     store,
-    restore: () =>
-      Object.defineProperty(globalThis, "localStorage", { value: prev, configurable: true }),
+    restore: () => {
+      if (prevDescriptor) {
+        Object.defineProperty(globalThis, "localStorage", prevDescriptor);
+      } else {
+        delete (globalThis as { localStorage?: Storage }).localStorage;
+      }
+    },
   };
 }
 
@@ -94,6 +101,13 @@ test("reconcileStorageEvent merges newer sibling-tab sessions and safely ignores
   assert.equal(reconcileStorageEvent(SESSIONS_KEY, null, current, []), null);
   assert.equal(reconcileStorageEvent(SESSIONS_KEY, "{broken", current, []), null);
   assert.equal(reconcileStorageEvent(PROVIDER_KEYS_KEY, "{broken", current, []), null);
+  assert.equal(reconcileStorageEvent(PROVIDER_KEYS_KEY, "{}", current, []), null);
+  assert.equal(reconcileStorageEvent(PROVIDER_KEYS_KEY, '{"corrupt":1}', current, []), null);
+  assert.equal(reconcileStorageEvent(PROVIDER_KEYS_KEY, '{"geminiApiKey":123}', current, []), null);
+  assert.equal(
+    reconcileStorageEvent(PROVIDER_KEYS_KEY, '{"geminiApiKey":"AIzaValid1234","openRouterApiKey":null}', current, []),
+    null
+  );
   assert.equal(reconcileStorageEvent(TUNING_KEY, null, current, []), null);
   assert.equal(reconcileStorageEvent(TUNING_KEY, "{broken", current, []), null);
   assert.equal(reconcileStorageEvent(UI_PREFS_KEY, null, current, []), null);
@@ -164,6 +178,14 @@ test("detectInAppBrowser flags Discord/WhatsApp/WebView and ignores standard Chr
     "Facebook"
   );
   assert.equal(
+    detectInAppBrowser("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 [FBAN/MessengerForiOS;FBAV/450.0]"),
+    "Messenger"
+  );
+  assert.equal(
+    detectInAppBrowser("Mozilla/5.0 (Linux; Android 15; Pixel 9 Build/WV.1234) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36"),
+    null
+  );
+  assert.equal(
     detectInAppBrowser("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) Line/14.0.0"),
     "Line"
   );
@@ -186,8 +208,28 @@ test("detectInAppBrowser flags Discord/WhatsApp/WebView and ignores standard Chr
   );
 });
 
-test("isStandaloneDisplayMode safely handles missing window and checks matchMedia / navigator", () => {
+test("isStandaloneDisplayMode returns false safely when window is missing and true when standalone matchMedia matches", (t) => {
   assert.equal(isStandaloneDisplayMode(), false);
+
+  const prevWindow = Object.getOwnPropertyDescriptor(globalThis, "window");
+  t.after(() => {
+    if (prevWindow) {
+      Object.defineProperty(globalThis, "window", prevWindow);
+    } else {
+      delete (globalThis as { window?: unknown }).window;
+    }
+  });
+
+  Object.defineProperty(globalThis, "window", {
+    value: {
+      matchMedia: (query: string) => ({
+        matches: query === "(display-mode: standalone)",
+      }),
+    },
+    configurable: true,
+    writable: true,
+  });
+  assert.equal(isStandaloneDisplayMode(), true);
 });
 
 test("estimateLocalStorageBytes ignores non-neural and PROVIDER_KEYS_KEY", (t) => {
@@ -217,7 +259,7 @@ test("buildDiagnosticsReport redacts echoed keys and emits only boolean key pres
     inAppBrowser: null,
     isOnline: true,
     provider: "gemini",
-    activeModel: "gemini-3.5-flash-lite",
+    activeModel: "sk-or-v1-leakedmodelkey99",
     hasGeminiKey: true,
     hasOpenRouterKey: false,
     sessionCount: 2,
@@ -228,8 +270,10 @@ test("buildDiagnosticsReport redacts echoed keys and emits only boolean key pres
 
   assert.match(report, /version: 1\.0\.0 \(abc1234\)/);
   assert.match(report, /platform: web-pwa-standalone/);
+  assert.match(report, /activeModel: \[REDACTED\]/);
   assert.match(report, /geminiKeySaved: true/);
   assert.match(report, /openRouterKeySaved: false/);
   assert.doesNotMatch(report, /AIzaSySecretLeak/);
+  assert.doesNotMatch(report, /sk-or-v1-leakedmodelkey99/);
   assert.match(report, /\[REDACTED\]/);
 });

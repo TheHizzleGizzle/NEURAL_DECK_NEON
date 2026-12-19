@@ -1,4 +1,4 @@
-import React, { useId, useMemo, useRef, useState } from "react";
+import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import type {
   AiProvider,
   DeckTuningConfig,
@@ -38,7 +38,7 @@ interface OptionsDialogProps {
     payload: ParsedBackupPayload,
     mode: BackupImportMode
   ) => void;
-  onCopyDiagnostics: () => void;
+  onCopyDiagnostics: () => Promise<boolean>;
 }
 
 const THEMES: Array<{ id: ThemeMode; label: string; desc: string }> = [
@@ -187,9 +187,32 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
   );
   const [backupFileName, setBackupFileName] = useState<string>("");
   const [backupError, setBackupError] = useState<string | null>(null);
+  const [diagnosticsCopied, setDiagnosticsCopied] = useState(false);
+  const diagnosticsTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const titleId = useId();
   const modelSelectId = useId();
+
+  useEffect(() => {
+    return () => {
+      if (diagnosticsTimerRef.current !== null) {
+        clearTimeout(diagnosticsTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleCopyDiagnosticsClick = async () => {
+    const copied = await onCopyDiagnostics();
+    if (!copied) return;
+    setDiagnosticsCopied(true);
+    if (diagnosticsTimerRef.current !== null) {
+      clearTimeout(diagnosticsTimerRef.current);
+    }
+    diagnosticsTimerRef.current = setTimeout(() => {
+      setDiagnosticsCopied(false);
+      diagnosticsTimerRef.current = null;
+    }, 2000);
+  };
 
   const pendingSummary = useMemo(
     () => (pendingBackup ? summarizeBackup(pendingBackup) : null),
@@ -667,10 +690,12 @@ export const OptionsDialog: React.FC<OptionsDialogProps> = ({
               </div>
               <button
                 type="button"
-                onClick={onCopyDiagnostics}
+                onClick={() => {
+                  void handleCopyDiagnosticsClick();
+                }}
                 className="px-chip-idle px-touch-ctrl h-[32px] shrink-0 cursor-pointer px-[12px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110"
               >
-                Copy Diagnostics
+                {diagnosticsCopied ? "Copied!" : "Copy Diagnostics"}
               </button>
             </div>
           </div>

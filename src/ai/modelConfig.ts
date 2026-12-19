@@ -4,7 +4,11 @@ import type {
   ProviderKeys,
   ReasoningPreset,
 } from "../types/deck";
-import { FEATURED_OPENROUTER_MODELS } from "./openRouterCatalog";
+import {
+  DEFAULT_OPENROUTER_MODEL,
+  FEATURED_OPENROUTER_MODELS,
+  RETIRED_OPENROUTER_MODELS,
+} from "./openRouterCatalog";
 
 export interface GeminiPresetInfo {
   id: ReasoningPreset;
@@ -74,12 +78,16 @@ export function formatActiveEngineLabel(
     return "OpenRouter (Add key in Options)";
   }
 
-  const modelId = tuning.openRouterModel?.trim();
+  const rawModelId = tuning.openRouterModel?.trim();
+  const modelId =
+    !rawModelId || RETIRED_OPENROUTER_MODELS.has(rawModelId)
+      ? DEFAULT_OPENROUTER_MODEL
+      : rawModelId;
   const featured = FEATURED_OPENROUTER_MODELS.find((m) => m.id === modelId);
   if (featured) {
     return `${featured.name} · ${tuning.divergence}`;
   }
 
-  const shortName = modelId ? modelId.split("/").pop() || modelId : "Custom";
+  const shortName = modelId.split("/").pop() || modelId;
   return `${shortName} · ${tuning.divergence}`;
 }

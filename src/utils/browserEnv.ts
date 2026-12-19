@@ -12,13 +12,13 @@ export function detectInAppBrowser(userAgent: string): string | null {
   if (/Discord/i.test(userAgent)) return "Discord";
   if (/WhatsApp/i.test(userAgent)) return "WhatsApp";
   if (/Instagram/i.test(userAgent)) return "Instagram";
-  if (/FBAN|FBAV/i.test(userAgent)) return "Facebook";
   if (/Messenger/i.test(userAgent)) return "Messenger";
+  if (/FBAN|FBAV/i.test(userAgent)) return "Facebook";
   if (/Line\//i.test(userAgent)) return "Line";
   if (/Snapchat/i.test(userAgent)) return "Snapchat";
   if (/BytedanceWebview|TikTok/i.test(userAgent)) return "TikTok";
-  // Generic Android WebView token (e.g. "; wv)")
-  if (/;\s*wv\)/i.test(userAgent) || /\bwv\b/i.test(userAgent)) return "an in-app browser";
+  // Generic Android WebView token (e.g. "; wv)" or "; wv;")
+  if (/;\s*wv[;)]/i.test(userAgent)) return "an in-app browser";
 
   return null;
 }
