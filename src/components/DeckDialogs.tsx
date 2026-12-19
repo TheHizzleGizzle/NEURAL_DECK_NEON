@@ -625,8 +625,13 @@ export const ForgeSkillDialog: React.FC<ForgeSkillDialogProps> = ({
 };
 
 /* --- 6. Error Dialog --- */
-interface ErrorDialogProps {
-  error: { code: string; details: string } | null;
+export interface ErrorDialogProps {
+  error: {
+    code: string;
+    details: string;
+    actionLabel?: string;
+    onAction?: () => void;
+  } | null;
   onClose: () => void;
 }
 
@@ -639,14 +644,33 @@ export const ErrorDialog: React.FC<ErrorDialogProps> = ({ error, onClose }) => (
     <p className="text-[13px] leading-[1.5] text-[var(--deck-text)] break-words">
       {error?.details}
     </p>
-    <div className="mt-[14px] flex justify-end">
-      <button
-        type="button"
-        onClick={onClose}
-        className="px-btn-cyan h-[34px] cursor-pointer px-[14px] font-mono text-[11px] font-bold"
-      >
-        Dismiss
-      </button>
+    <div className="mt-[14px] flex justify-end gap-[8px]">
+      {error?.actionLabel && error?.onAction ? (
+        <>
+          <button
+            type="button"
+            onClick={onClose}
+            className="px-chip-idle px-touch-ctrl h-[34px] cursor-pointer px-[12px] font-mono text-[11px] font-bold text-[var(--deck-text-muted)]"
+          >
+            Dismiss
+          </button>
+          <button
+            type="button"
+            onClick={error.onAction}
+            className="px-btn-cyan px-touch-ctrl h-[34px] cursor-pointer px-[14px] font-mono text-[11px] font-bold"
+          >
+            {error.actionLabel}
+          </button>
+        </>
+      ) : (
+        <button
+          type="button"
+          onClick={onClose}
+          className="px-btn-cyan px-touch-ctrl h-[34px] cursor-pointer px-[14px] font-mono text-[11px] font-bold"
+        >
+          Dismiss
+        </button>
+      )}
     </div>
   </DialogShell>
 );

@@ -2,11 +2,17 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   mergeBackupData,
+  resolveImportedPreferences,
   summarizeBackup,
   validateAndParseBackup,
 } from "./backupUtils";
 import { KONAMI_SEQUENCE, advanceKonamiBuffer } from "./overclock";
-import type { BrainstormSession, CreativeSkill } from "../types/deck";
+import type {
+  BrainstormSession,
+  CreativeSkill,
+  DeckTuningConfig,
+  UiPreferences,
+} from "../types/deck";
 
 function makeSession(overrides: Partial<BrainstormSession> = {}): BrainstormSession {
   return {
@@ -189,4 +195,123 @@ test("advanceKonamiBuffer detects the Konami sequence case-insensitively and res
   }
   assert.equal(matched, true);
   assert.equal(buf.length, 0);
+});
+
+test("resolveImportedPreferences preserves local prefs on merge and restores sanitized tuning/uiPrefs on replace", () => {
+  const currentTuning: DeckTuningConfig = {
+    provider: "gemini",
+    openRouterModel: "openrouter/free",
+    reasoningPreset: "balanced",
+    divergence: "balanced",
+    globalContext: "Local persona",
+  };
+  const currentPrefs: UiPreferences = {
+    theme: "dark",
+    showGrid: true,
+    compactCards: false,
+  };
+  const incoming = validateAndParseBackup(
+    JSON.stringify({
+      sessions: [makeSession({ id: "s_imp" })],
+      customSkills: [],
+      tuning: {
+        reasoningPreset: "deep",
+        divergence: "wild",
+        globalContext: "Imported persona",
+      },
+      uiPrefs: { theme: "light", showGrid: false, compactCards: true },
+    })
+  );
+
+  const merged = resolveImportedPreferences(
+    currentTuning,
+    currentPrefs,
+    incoming,
+    "merge"
+  );
+  assert.deepEqual(merged.tuning, currentTuning);
+  assert.deepEqual(merged.uiPrefs, currentPrefs);
+
+  const replaced = resolveImportedPreferences(
+    currentTuning,
+    currentPrefs,
+    incoming,
+    "replace"
+  );
+  assert.equal(replaced.tuning.provider, "gemini");
+  assert.equal(replaced.tuning.reasoningPreset, "deep");
+  assert.equal(replaced.tuning.divergence, "wild");
+  assert.equal(replaced.tuning.globalContext, "Imported persona");
+  assert.deepEqual(replaced.uiPrefs, {
+    theme: "light",
+    showGrid: false,
+    compactCards: true,
+  });
+});
+
+test("resolveImportedPreferences maps retired openRouterModel to openrouter/free on replace", () => {
+  const currentTuning: DeckTuningConfig = {
+    provider: "openrouter",
+    openRouterModel: "anthropic/claude-sonnet-4",
+    reasoningPreset: "balanced",
+    divergence: "balanced",
+    globalContext: "Local persona",
+  };
+  const currentPrefs: UiPreferences = {
+    theme: "dark",
+    showGrid: true,
+    compactCards: false,
+  };
+
+  // Pre-update backup carrying retired google/gemini-2.5-flash in incoming.tuning
+  const incomingWithRetired = {
+    exportedAt: "2026-12-01T00:00:00.000Z",
+    sessions: [makeSession({ id: "s_legacy" })],
+    customSkills: [],
+    tuning: {
+      openRouterModel: "google/gemini-2.5-flash",
+      reasoningPreset: "deep" as const,
+    },
+  };
+
+  const merged = resolveImportedPreferences(
+    currentTuning,
+    currentPrefs,
+    incomingWithRetired,
+    "merge"
+  );
+  assert.equal(merged.tuning.openRouterModel, "anthropic/claude-sonnet-4");
+
+  const replaced = resolveImportedPreferences(
+    currentTuning,
+    currentPrefs,
+    incomingWithRetired,
+    "replace"
+  );
+  assert.equal(replaced.tuning.openRouterModel, "openrouter/free");
+  assert.equal(replaced.tuning.reasoningPreset, "deep");
+
+  // Also upgrades if local currentTuning carried a retired model during replace
+  const legacyLocalTuning: DeckTuningConfig = {
+    ...currentTuning,
+    openRouterModel: "google/gemini-2.5-flash",
+  };
+  const parsedBackup = validateAndParseBackup(
+    JSON.stringify({
+      sessions: [makeSession({ id: "s_legacy_2" })],
+      customSkills: [],
+      tuning: {
+        openRouterModel: "google/gemini-2.5-flash",
+        reasoningPreset: "fast",
+      },
+    })
+  );
+  const replacedFromLegacyLocal = resolveImportedPreferences(
+    legacyLocalTuning,
+    currentPrefs,
+    parsedBackup,
+    "replace"
+  );
+  assert.equal(replacedFromLegacyLocal.tuning.openRouterModel, "openrouter/free");
+  assert.equal(replacedFromLegacyLocal.tuning.reasoningPreset, "fast");
 });

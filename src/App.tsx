@@ -23,11 +23,16 @@ import {
   synthesizeConvergenceBrief,
 } from "./ai/aiClient";
 import {
+  isAuthOrBillingError,
+  isRequestCancelledError,
+} from "./ai/directProviders";
+import {
   formatActiveEngineLabel,
   getGeminiPresetInfo,
 } from "./ai/modelConfig";
 import { FEATURED_OPENROUTER_MODELS } from "./ai/openRouterCatalog";
 import { IS_NATIVE, copyText, saveTextFile } from "./platform/native";
+import { BUILT_IN_SKILLS } from "./data/builtInSkills";
 import { generateId } from "./data/starterSession";
 import {
   estimateLocalStorageBytes,
@@ -50,6 +55,7 @@ import {
   isStandaloneDisplayMode,
 } from "./utils/browserEnv";
 import { buildDiagnosticsReport, redactSecrets } from "./utils/diagnostics";
+import { reconcileStorageEvent } from "./utils/tabSync";
 import {
   banishCardSubtree,
   buildCardMetaMaps,
@@ -98,6 +104,7 @@ import {
   type BackupImportMode,
   type ParsedBackupPayload,
   mergeBackupData,
+  resolveImportedPreferences,
 } from "./utils/backupUtils";
 import {
   CHAOS_GREMLIN_SKILL,
@@ -182,7 +189,7 @@ export default function App() {
     setKeySaveFailed(!ok);
     if (!ok) setStorageFull(true);
   };
-  const hasActiveProviderKey =
+  const activeProviderHasKey =
     tuning.provider === "openrouter"
       ? Boolean(providerKeys.openRouterApiKey.trim())
       : Boolean(providerKeys.geminiApiKey.trim());
@@ -194,6 +201,7 @@ export default function App() {
         : null,
     []
   );
+  const [inAppBannerDismissed, setInAppBannerDismissed] = useState(false);
   const buildLabel = `${__APP_VERSION__} (${__BUILD_SHA__})`;
   const [lastError, setLastError] = useState<string | null>(null);
 
@@ -254,17 +262,24 @@ export default function App() {
   const [errorDialog, setErrorDialog] = useState<{
     code: string;
     details: string;
+    actionLabel?: string;
+    onAction?: () => void;
   } | null>(null);
   const [exportDialogOpen, setExportDialogOpen] = useState(false);
 
   const treeScrollRef = useRef<HTMLDivElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const speechRecRef = useRef<{ stop: () => void } | null>(null);
+  const aiAbortRef = useRef<AbortController | null>(null);
   const brandClicksRef = useRef<number[]>([]);
   const konamiBufferRef = useRef<string[]>([]);
   const burstTimerRef = useRef<number | null>(null);
   const toastTimerRef = useRef<number | null>(null);
   const undoActionRef = useRef<UndoAction | null>(null);
+  const sessionsRef = useRef(sessions);
+  sessionsRef.current = sessions;
+  const customSkillsRef = useRef<CreativeSkill[]>([]);
+  customSkillsRef.current = baseSkills.filter((s) => !s.builtIn);
 
   const speechSupported = useMemo(() => {
     if (typeof window === "undefined") return false;
@@ -284,6 +299,8 @@ export default function App() {
         window.clearTimeout(burstTimerRef.current);
       }
       speechRecRef.current?.stop();
+      aiAbortRef.current?.abort();
+      aiAbortRef.current = null;
     };
   }, []);
 
@@ -384,6 +401,77 @@ export default function App() {
     setSearchQuery("");
     setActiveTag(null);
   }, [activeSession?.id]);
+
+  // Cross-tab localStorage synchronization (PWA / web tabs; never writes back)
+  useEffect(() => {
+    if (IS_NATIVE) return;
+    const handleStorage = (e: StorageEvent) => {
+      if (e.storageArea && e.storageArea !== window.localStorage) return;
+      const patch = reconcileStorageEvent(
+        e.key,
+        e.newValue,
+        sessionsRef.current,
+        customSkillsRef.current
+      );
+      if (!patch) return;
+
+      if (patch.sessions && patch.sessions.length > 0) {
+        const nextSessions = patch.sessions;
+        const currentActiveId = activeSessionIdRef.current;
+        const prevActive = sessionsRef.current.find(
+          (s) => s.id === currentActiveId
+        );
+        sessionsRef.current = nextSessions;
+        setSessions(nextSessions);
+
+        if (!nextSessions.some((s) => s.id === currentActiveId)) {
+          setActiveSessionIdState(nextSessions[0].id);
+          setSelectedMashupIds([]);
+          setFocusedCardId(null);
+        } else {
+          const updatedActive = nextSessions.find(
+            (s) => s.id === currentActiveId
+          );
+          if (
+            updatedActive &&
+            prevActive &&
+            updatedActive.seedPrompt !== prevActive.seedPrompt &&
+            document.activeElement !== seedTextareaRef.current
+          ) {
+            setSeedPromptInput(updatedActive.seedPrompt);
+          }
+        }
+      }
+
+      if (patch.customSkills) {
+        customSkillsRef.current = patch.customSkills;
+        const nextBaseSkills = [...BUILT_IN_SKILLS, ...patch.customSkills];
+        setBaseSkills(nextBaseSkills);
+        setActiveSkillId((curr) => {
+          if (curr === CHAOS_GREMLIN_SKILL.id) return curr;
+          return nextBaseSkills.some((s) => s.id === curr)
+            ? curr
+            : nextBaseSkills[0]?.id ?? "skill_diverge_10x";
+        });
+      }
+
+      if (patch.providerKeys) {
+        setProviderKeys(patch.providerKeys);
+        setKeySaveFailed(false);
+      }
+
+      if (patch.tuning) {
+        setTuning(patch.tuning);
+      }
+
+      if (patch.uiPrefs) {
+        setUiPrefs(patch.uiPrefs);
+      }
+    };
+
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
 
   const updateSessions = useCallback(
     (updater: (prev: BrainstormSession[]) => BrainstormSession[]) => {
@@ -572,6 +660,19 @@ export default function App() {
     setSessions(merged.sessions);
     setBaseSkills(loadAllSkills());
 
+    const resolvedPrefs = resolveImportedPreferences(
+      tuning,
+      uiPrefs,
+      payload,
+      mode
+    );
+    if (mode === "replace") {
+      setTuning(resolvedPrefs.tuning);
+      saveTuningConfig(resolvedPrefs.tuning);
+      setUiPrefs(resolvedPrefs.uiPrefs);
+      saveUiPreferences(resolvedPrefs.uiPrefs);
+    }
+
     if (
       mode === "replace" ||
       !merged.sessions.some((s) => s.id === activeSessionId)
@@ -582,6 +683,10 @@ export default function App() {
         setActiveSessionId(nextActive.id);
         setSelectedMashupIds([]);
         setFocusedCardId(null);
+        if (mode === "replace") {
+          setSeedPromptInput(nextActive.seedPrompt);
+          setPreviousSeedDraft(null);
+        }
       }
     }
 
@@ -774,11 +879,68 @@ export default function App() {
   );
 
   const isAnyAiBusy = Boolean(loadingMessage) || isSharpening || isSynthesizing;
+  const activeAiStatus =
+    loadingMessage ??
+    (isSharpening
+      ? "Sharpening seed prompt..."
+      : isSynthesizing
+      ? "Synthesizing decision brief..."
+      : null);
+
+  const ensureActiveProviderKey = useCallback((): boolean => {
+    if (activeProviderHasKey) return true;
+    setOptionsOpen(true);
+    showToast(
+      "Add a free Gemini key or OpenRouter key in Options to start generating ideas."
+    );
+    return false;
+  }, [activeProviderHasKey, showToast]);
+
+  const beginAiRequest = useCallback((): AbortSignal => {
+    aiAbortRef.current?.abort();
+    const controller = new AbortController();
+    aiAbortRef.current = controller;
+    return controller.signal;
+  }, []);
+
+  const cancelActiveAiRequest = useCallback(() => {
+    const controller = aiAbortRef.current;
+    aiAbortRef.current = null;
+    controller?.abort();
+  }, []);
+
+  const handleAiError = useCallback(
+    (code: string, err: unknown, fallbackMessage: string) => {
+      if (isRequestCancelledError(err)) {
+        showToast("AI request cancelled.");
+        return;
+      }
+      const rawDetails =
+        err instanceof Error && err.message ? err.message : fallbackMessage;
+      const details = redactSecrets(rawDetails);
+      setLastError(details);
+      setErrorDialog({
+        code,
+        details,
+        ...(isAuthOrBillingError(details)
+          ? {
+              actionLabel: "Open AI Setup",
+              onAction: () => {
+                setErrorDialog(null);
+                setOptionsOpen(true);
+              },
+            }
+          : {}),
+      });
+    },
+    [showToast]
+  );
 
   /* --- AI Operations --- */
 
   const sparkRootIdeas = async (overridePrompt?: string) => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     const seed = (overridePrompt ?? seedPromptInput).trim();
     if (!seed) {
       showToast("Enter a seed idea in the bottom dock first.");
@@ -796,14 +958,20 @@ export default function App() {
 
     const badge = activeSkill?.badge ?? "SEED";
     setLoadingMessage(`Sparking root ideas with [${badge}]...`);
+    const signal = beginAiRequest();
     try {
       const generated = await generateSeedIdeas(
         tuning,
         seed,
         targetConstraints,
         activeSkill,
-        targetGraveyard
+        targetGraveyard,
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => ({
         ...s,
         seedPrompt: seed,
@@ -818,17 +986,18 @@ export default function App() {
         });
       }
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Unexpected AI request error";
-      setLastError(redactSecrets(details));
-      setErrorDialog({ code: "Spark Failed", details });
+      handleAiError("Spark Failed", err, "Unexpected AI request error");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setLoadingMessage(null);
     }
   };
 
   const handleSharpenSeed = async () => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     const raw = seedPromptInput.trim();
     if (!raw) {
       showToast("Type a rough seed idea first to sharpen it.");
@@ -839,13 +1008,19 @@ export default function App() {
     const targetGraveyard = getActiveGraveyardEntries(activeSession);
 
     setIsSharpening(true);
+    const signal = beginAiRequest();
     try {
       const sharpened = await sharpenSeedPrompt(
         tuning,
         raw,
         targetConstraints,
-        targetGraveyard
+        targetGraveyard,
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => ({ ...s, seedPrompt: sharpened }));
       if (activeSessionIdRef.current === targetSessionId) {
         setPreviousSeedDraft(raw);
@@ -853,11 +1028,11 @@ export default function App() {
       }
       showToast("Seed sharpened. Ready to spark.");
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Could not sharpen seed prompt";
-      setLastError(redactSecrets(details));
-      setErrorDialog({ code: "Sharpen Failed", details });
+      handleAiError("Sharpen Failed", err, "Could not sharpen seed prompt");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setIsSharpening(false);
     }
   };
@@ -868,6 +1043,7 @@ export default function App() {
     steeringNote?: string
   ) => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     const targetSessionId = activeSession.id;
     const targetSeed = activeSession.seedPrompt;
     const targetConstraints = activeSession.sessionConstraints;
@@ -890,6 +1066,7 @@ export default function App() {
         ? `Branching "${parent.title}" with steering...`
         : `Branching "${parent.title}" via [${skill.badge}]...`
     );
+    const signal = beginAiRequest();
     try {
       const children = await branchFromCard(
         tuning,
@@ -900,8 +1077,13 @@ export default function App() {
         targetConstraints,
         skill,
         targetGraveyard,
-        steeringNote
+        steeringNote,
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => {
         const idx = s.cards.findIndex((c) => c.id === parent.id);
         const nextCards = [...s.cards];
@@ -923,17 +1105,18 @@ export default function App() {
         setActiveTag(null);
       }
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Unexpected AI request error";
-      setLastError(redactSecrets(details));
-      setErrorDialog({ code: "Branch Failed", details });
+      handleAiError("Branch Failed", err, "Unexpected AI request error");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setLoadingMessage(null);
     }
   };
 
   const executeMashup = async () => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     if (selectedMashupIds.length < 2) {
       showToast("Select at least 2 idea cards with [+ Splice] to fuse them.");
       return;
@@ -952,14 +1135,20 @@ export default function App() {
     if (selectedCards.length < 2) return;
 
     setLoadingMessage(`Splicing ${selectedCards.length} ideas into hybrids...`);
+    const signal = beginAiRequest();
     try {
       const hybrids = await mashupCards(
         tuning,
         selectedCards,
         targetSeed,
         targetConstraints,
-        targetGraveyard
+        targetGraveyard,
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       const anchor = selectedCards[0];
       updateSessionById(targetSessionId, (s) => {
         const nextCards = s.cards.map((c) =>
@@ -985,17 +1174,18 @@ export default function App() {
         setActiveTag(null);
       }
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Unexpected AI request error";
-      setLastError(redactSecrets(details));
-      setErrorDialog({ code: "Splice Failed", details });
+      handleAiError("Splice Failed", err, "Unexpected AI request error");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setLoadingMessage(null);
     }
   };
 
   const handleSynthesizeBrief = async (format: BriefFormat) => {
     if (isAnyAiBusy) return;
+    if (!ensureActiveProviderKey()) return;
     if (starredCards.length === 0) {
       showToast("Star at least one idea card first.");
       return;
@@ -1007,6 +1197,7 @@ export default function App() {
     const targetGraveyard = getActiveGraveyardEntries(activeSession);
 
     setIsSynthesizing(true);
+    const signal = beginAiRequest();
     try {
       const brief = await synthesizeConvergenceBrief(
         tuning,
@@ -1014,16 +1205,21 @@ export default function App() {
         targetFinalists,
         targetSeed,
         targetConstraints,
-        targetGraveyard
+        targetGraveyard,
+        signal
       );
+      if (signal.aborted) {
+        showToast("AI request cancelled.");
+        return;
+      }
       updateSessionById(targetSessionId, (s) => ({ ...s, brief }));
       showToast("Decision brief synthesized.");
     } catch (err) {
-      const details =
-        err instanceof Error ? err.message : "Could not synthesize brief";
-      setLastError(redactSecrets(details));
-      setErrorDialog({ code: "Synthesis Failed", details });
+      handleAiError("Synthesis Failed", err, "Could not synthesize brief");
     } finally {
+      if (aiAbortRef.current?.signal === signal) {
+        aiAbortRef.current = null;
+      }
       setIsSynthesizing(false);
     }
   };
@@ -1605,6 +1801,7 @@ export default function App() {
       onUpdateRatings={handleUpdateRatings}
       onToggleStar={handleToggleStar}
       onSynthesizeBrief={handleSynthesizeBrief}
+      onCancelSynthesize={cancelActiveAiRequest}
       onClearBrief={() => updateActiveSession((s) => ({ ...s, brief: null }))}
       onCopyBrief={handleCopyBrief}
       onToggleGraveMute={handleToggleGraveMute}
@@ -1717,11 +1914,35 @@ export default function App() {
             <button
               type="button"
               onClick={() => setOptionsOpen(true)}
-              aria-label="Open Deck Options"
-              className="px-chip-idle flex h-[30px] cursor-pointer items-center gap-[5px] px-[8px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110 sm:h-[32px] sm:px-[10px]"
+              aria-label={
+                activeProviderHasKey
+                  ? "Open Deck Options"
+                  : "Open Deck Options — API key needed"
+              }
+              title={
+                activeProviderHasKey
+                  ? "Deck Options"
+                  : "Open Deck Options — API key needed"
+              }
+              className={`px-chip-idle relative flex h-[30px] cursor-pointer items-center gap-[5px] px-[8px] font-mono text-[11px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110 sm:h-[32px] sm:px-[10px] ${
+                !activeProviderHasKey ? "border-[var(--deck-amber)]" : ""
+              }`}
             >
-              <PxSlidersIcon size={13} color="var(--deck-green)" />
+              <PxSlidersIcon
+                size={13}
+                color={
+                  activeProviderHasKey
+                    ? "var(--deck-green)"
+                    : "var(--deck-amber)"
+                }
+              />
               <span className="hidden sm:inline">Options</span>
+              {!activeProviderHasKey && (
+                <span
+                  aria-hidden="true"
+                  className="absolute -top-[3px] -right-[3px] h-[8px] w-[8px] border border-[var(--deck-panel)] bg-[var(--deck-amber)]"
+                />
+              )}
             </button>
 
             {/* Export Markdown Button */}
@@ -1736,6 +1957,26 @@ export default function App() {
             </button>
           </div>
         </header>
+
+        {/* Dismissible In-App Browser Guidance Banner */}
+        {!IS_NATIVE && inAppBrowserName && !inAppBannerDismissed && (
+          <div
+            role="status"
+            className="flex shrink-0 items-center justify-between gap-[8px] border-x-2 border-b-2 border-[var(--deck-amber)] bg-[var(--deck-amber-bg)] px-[12px] py-[7px] lg:border-2"
+          >
+            <span className="min-w-0 flex-1 text-[12px] leading-[1.4] font-medium text-[var(--deck-text)]">
+              {`Opened in ${inAppBrowserName} — tap ⋮ → Open in Chrome to install the app and keep your saved keys.`}
+            </span>
+            <button
+              type="button"
+              onClick={() => setInAppBannerDismissed(true)}
+              aria-label="Dismiss in-app browser notice"
+              className="px-chip-idle px-touch-ctrl h-[28px] shrink-0 cursor-pointer px-[9px] font-mono text-[10px] font-bold whitespace-nowrap text-[var(--deck-text)] hover:brightness-110"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
 
         {/* WORKSTATION BODY: 2-Column Split on Desktop, Single Column on Mobile */}
         <div className="grid min-h-0 flex-1 grid-cols-1 lg:grid-cols-[minmax(0,1fr)_390px] lg:gap-[12px] xl:grid-cols-[minmax(0,1fr)_420px]">
@@ -1841,16 +2082,23 @@ export default function App() {
             </div>
 
             {/* Active AI Loading Banner */}
-            {loadingMessage && (
+            {activeAiStatus && (
               <div
                 role="status"
                 aria-live="polite"
                 className="flex shrink-0 items-center gap-[8px] border-b border-[var(--deck-cyan)]/30 bg-[var(--deck-cyan-soft)] px-[12px] py-[7px]"
               >
                 <span className="h-[12px] w-[12px] shrink-0 animate-spin border-2 border-[var(--deck-cyan)] border-t-transparent" />
-                <span className="truncate font-mono text-[11px] font-bold text-[var(--deck-cyan)]">
-                  {loadingMessage}
+                <span className="min-w-0 flex-1 truncate font-mono text-[11px] font-bold text-[var(--deck-cyan)]">
+                  {activeAiStatus}
                 </span>
+                <button
+                  type="button"
+                  onClick={cancelActiveAiRequest}
+                  className="px-grave-badge px-touch-ctrl h-[26px] shrink-0 cursor-pointer px-[9px] font-mono text-[10px] font-bold whitespace-nowrap text-[var(--deck-crimson)] hover:brightness-110"
+                >
+                  Cancel
+                </button>
               </div>
             )}
 
@@ -1989,7 +2237,7 @@ export default function App() {
             )}
 
             {/* Prompt for an API key before the first AI call */}
-            {!hasActiveProviderKey && (
+            {!activeProviderHasKey && (
               <div
                 role="status"
                 className="flex shrink-0 items-center gap-[8px] border-t border-[var(--deck-amber)]/40 bg-[var(--deck-panel-alt)] px-[12px] py-[8px]"
