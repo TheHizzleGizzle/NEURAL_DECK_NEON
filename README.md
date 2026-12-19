@@ -33,7 +33,7 @@
 
 Most AI brainstorming happens inside a **linear chat scroll**. Good tangents get buried fifty messages up, every follow-up drifts back toward generic clichés, and turning a messy transcript into a concrete decision takes manual copy-pasting.
 
-**NEURAL//DECK** replaces the chat box with a **branching cyber-deck workstation** (rewritten in React, TypeScript, Tailwind CSS, and Express from the original Android app):
+**NEURAL//DECK** replaces the chat box with a **branching cyber-deck workstation** (built in React, TypeScript, and Tailwind CSS from the original Android app):
 
 - **Think in trees, not threads** — Spark root concept cartridges from a seed prompt, then branch any promising card into child subtrees connected by 90-degree neon circuit rails.
 - **Steer with structured thinking frameworks** — Slot built-in lateral-thinking cartridges (`10X_DIVERGE`, `SCAMPER`, `1ST_PRINC`, `PRE_MORTEM`, and more) or forge your own custom skills.
@@ -77,15 +77,15 @@ Arm the deck—or branch a single card—with any of the 8 built-in thinking fra
       <img src="docs/media/preview-mobile.png" alt="NEURAL//DECK mobile layout on Android and PWA" width="280" />
     </td>
     <td valign="top">
-      <h4>Brainstorm Anywhere — Offline-First</h4>
+      <h4>Installable Static PWA &amp; Native Android App</h4>
       <p>
-        NEURAL//DECK adapts cleanly to phones as an installable <strong>Progressive Web App (PWA)</strong> and ships as a native <strong>Android APK</strong> via Capacitor.
+        NEURAL//DECK adapts cleanly to phones as a zero-server <strong>Chromium Progressive Web App (PWA)</strong> and ships as a native <strong>Android APK</strong> via Capacitor from the exact same <code>dist/</code> bundle.
       </p>
       <ul>
-        <li><strong>Local-first persistence:</strong> Sessions, starred finalists, custom skills, and graveyard guardrails live in <code>localStorage</code> so you can review, edit, filter, and organize ideas offline.</li>
+        <li><strong>Local device persistence:</strong> Sessions, starred finalists, custom skills, graveyard guardrails, and theme preferences live in <code>localStorage</code> and sync across open browser tabs. An internet connection is required to launch the web PWA and run AI calls.</li>
         <li><strong>Touch-ready workstation:</strong> Quick-access header counters jump straight to your Shortlist and Graveyard sheets, with hardware back-button support on Android.</li>
-        <li><strong>Instant exports:</strong> Export full indented Markdown trees or JSON backups—opening the native share sheet on Android so you can send specs straight to Files or Drive.</li>
-        <li><strong>Bring your own key on mobile:</strong> The Android build talks directly to Gemini or OpenRouter using API keys stored privately on-device.</li>
+        <li><strong>Portable exports &amp; JSON restore:</strong> Export full indented Markdown trees or JSON backups (opening the native share sheet on Android), and restore backups anytime via <strong>Merge</strong> or <strong>Replace All</strong> in Options.</li>
+        <li><strong>Unified direct BYOK:</strong> Both the web PWA and Android APK call Gemini or OpenRouter directly from your device using API keys stored only in local storage (never included in JSON backups or Diagnostics).</li>
       </ul>
     </td>
   </tr>
@@ -143,8 +143,8 @@ Need a specialized lens (e.g., *Regulatory Stress-Test*, *Hardware BOM Minifier*
 - **Convergence Shortlist & Decision Briefs**: Rate starred finalists on Impact and Effort (auto-classified into `Quick Win`, `Big Bet`, `Incremental`, or `Reconsider`) and synthesize a `48h MVP`, `1-Page Spec`, or `Tradeoffs` decision brief.
 - **Anti-Pattern Idea Graveyard**: Banish cards (and their subtrees) with reason tags (`TOO_CLICHE`, `OUT_OF_SCOPE`, `WRONG_VIBE`, `DEAD_END`) or custom rules to inject negative memory into future AI prompts; toggle rules (`Mute Rule` / `Enable Rule`), revive branches, or purge entries.
 - **1-Click Inline Seed Sharpener**: Tighten rough seed ideas into crisp creative briefs with single-click `Revert` back to the prior draft.
-- **Built-in Gemini & OpenRouter Integration**: Web builds proxy requests server-side through Express (`/api/ai/chat`) with built-in Gemini support (`@google/genai`) and OpenRouter OAuth PKCE (`Fast` / `Balanced` / `Deep` reasoning presets, `Grounded` / `Balanced` / `Wild` divergence styles, and session/global context constraints).
-- **Dark/Light Themes, Offline PWA & Exports**: Switch between Dark (*Midnight Cyber-Deck*) and Light (*Daylight Technical Blueprint*) modes, work offline with local `localStorage` persistence, switch/rename/delete sessions, and export Markdown trees or JSON backups.
+- **Direct Gemini & OpenRouter BYOK**: Both web PWA and Android builds call Gemini (`@google/genai`: `Fast` via `gemini-3.5-flash-lite`, `Balanced` and `Deep` via `gemini-4-hydrogen`) or OpenRouter (`openrouter/free` default plus the live model catalog) directly from the client using your own API key (`Grounded` / `Balanced` / `Wild` divergence styles, session/global context constraints, and one-click mid-flight AI cancellation).
+- **Dark/Light Themes, Static PWA & Backup Restore**: Switch between Dark (*Midnight Cyber-Deck*) and Light (*Daylight Technical Blueprint*) modes with zero dark flash on reload, install as a Chromium PWA or Android APK, sync edits across open tabs, export Markdown trees, and export/import JSON backups (`Merge (Safe)` or `Replace All`) in **Options → Local Data Backup & Restore**.
 
 ---
 
@@ -153,7 +153,7 @@ Need a specialized lens (e.g., *Regulatory Stress-Test*, *Hardware BOM Minifier*
 ### Prerequisites
 
 - **Node.js 22+** (or modern Node with npm)
-- A **Gemini API key** (`GEMINI_API_KEY`) and/or an **OpenRouter** account for AI generation
+- A **Gemini API key** (<https://aistudio.google.com/apikey>) and/or an **OpenRouter API key** (<https://openrouter.ai/keys>) for AI generation (no backend server or `.env` file is needed)
 
 ### Quick Start
 
@@ -163,57 +163,65 @@ Need a specialized lens (e.g., *Regulatory Stress-Test*, *Hardware BOM Minifier*
    npm install
    ```
 
-2. **Configure environment variables** (copy `.env.example` to `.env`):
-
-   ```bash
-   cp .env.example .env
-   ```
-
-   ```env
-   # Built-in Gemini API key (used by the Express /api/ai/chat proxy)
-   GEMINI_API_KEY=your_gemini_api_key_here
-
-   # Optional: Public URL for OpenRouter OAuth PKCE callback
-   APP_URL=http://localhost:3000
-   ```
-
-3. **Run the development server:**
+2. **Run the development server:**
 
    ```bash
    npm run dev
    ```
 
-   The server listens on `http://0.0.0.0:3000` (port configurable via `PORT`).
+   Open the local Vite URL printed in the terminal (default `http://localhost:5173`).
+
+3. **Configure your API key (BYOK):**
+
+   Click **Options** (`⚙`) → **AI Engine & Model Selection**, choose **Gemini** (`AIza...`) or **OpenRouter** (`sk-or-v1-...`, which defaults to `openrouter/free`), and paste your key. Keys are stored only in your device's `localStorage`, excluded from JSON backups, and redacted in **Copy Diagnostics**.
 
 ### Useful Scripts
 
 | Command | Purpose |
 | :--- | :--- |
-| `npm run dev` | Start Express + Vite middleware dev server on port `3000` |
-| `npm run build` | Build production frontend bundle to `dist/` |
-| `npm start` | Serve the production build via Express (`server.ts --prod`) |
+| `npm run dev` | Start Vite development server |
+| `npm run build` | Build production static bundle to `dist/` |
+| `npm run preview` | Preview the production `dist/` bundle locally |
 | `npm run lint` | Run TypeScript type-checking (`tsc --noEmit`) |
-| `npm test` | Run unit tests (`treeUtils.test.ts` and `aiClient.test.ts`) |
-| `npm run android:sync` | Build web assets and sync into the Capacitor Android project |
+| `npm test` | Run all 6 unit test files via `tsx --test` |
+| `npm run android:sync` | Build `dist/` and sync into the Capacitor Android project |
 | `npm run android:apk` | Build debug APK to `apk/neural-deck-<version>-debug.apk` |
+
+`npm test` runs all 6 test suites:
+
+1. `src/utils/treeUtils.test.ts`
+2. `src/ai/aiClient.test.ts`
+3. `src/utils/backupUtils.test.ts`
+4. `src/utils/staticAssets.test.ts`
+5. `src/ai/directProviders.test.ts`
+6. `src/utils/storageAndSync.test.ts`
+
+### Cloudflare Pages Deployment & Chromium PWA Install
+
+NEURAL//DECK deploys as a zero-server static site on **Cloudflare Pages** (free `*.pages.dev` hosting) with no service worker:
+
+- **Build settings:** Build command `npm ci && npm run build`, Build output directory `dist`, Root directory `/`.
+- **Headers & CSP (`public/_headers`):** Enforces a strict `Content-Security-Policy` (`script-src 'self'`, `connect-src 'self' https://generativelanguage.googleapis.com https://openrouter.ai`, `frame-ancestors 'none'`), `Cache-Control: no-cache` on `/`, `/index.html`, `/manifest.webmanifest`, and `/theme-init.js`, and `public, max-age=31536000, immutable` on `/assets/*`.
+- **Install on Desktop Chrome:** Open your deployed `*.pages.dev` URL while online and click the **Install** icon in Chrome's address bar (or `⋮ → Cast, save, and share → Install page as app`).
+- **Install on Mobile Chrome (Android):** Open the site in Chrome (if opened inside an in-app browser like Discord or WhatsApp, tap `⋮ → Open in Chrome` first so your saved keys stay in Chrome), then tap `⋮ → Install app` (or `Add to Home screen`).
 
 ### Architecture at a Glance
 
-- **Frontend (`src/`)**: React 19 + TypeScript + Tailwind CSS v4 with local-first state in `localStorage` and PWA service worker via `vite-plugin-pwa`.
-- **Web AI Proxy (`server.ts`)**: Express 5 server exposing `/api/ai/chat`, `/api/ai/status`, `/api/ai/models`, and OpenRouter OAuth PKCE endpoints so browser keys stay server-side.
-- **Native Mobile (`android/`, `src/platform/`)**: Capacitor 8 wrapper calling Gemini/OpenRouter directly from the device using privately stored API keys, plus native Clipboard/Filesystem/Share integration.
+- **Frontend (`src/`)**: React 19 + TypeScript + Tailwind CSS v4 zero-server static Chromium PWA (`public/manifest.webmanifest`, `public/_headers`, `public/theme-init.js`, zero service worker) with `localStorage` persistence, cross-tab `storage` synchronization (`src/utils/tabSync.ts`), and JSON backup export/restore (`src/utils/backupUtils.ts`).
+- **Direct AI Transport (`src/ai/`)**: Unified client-side BYOK layer calling Gemini (`@google/genai`) and OpenRouter (`https://openrouter.ai`) directly from browser or device with `AbortController` cancellation, secret redaction, and centralized model presets (`src/ai/modelConfig.ts`, `src/ai/openRouterCatalog.ts`).
+- **Native Mobile (`android/`, `src/platform/`)**: Capacitor 8 Android wrapper sharing the exact same `dist/` bundle, adding native Clipboard/Filesystem/Share exports and hardware back-button handling.
 
 ---
 
 ## Android App (APK)
 
-The same React app ships as a native Android app via [Capacitor](https://capacitorjs.com) (`android/`, `capacitor.config.ts`).
-There is no Express server on the phone, so the app talks to AI providers **directly** using your own API key:
+The same `dist/` bundle ships as a native Android app via [Capacitor](https://capacitorjs.com) (`android/`, `capacitor.config.ts`).
+Like the web PWA, the Android app talks to AI providers **directly** using your own API key:
 
-- **Gemini** — paste a key from <https://aistudio.google.com/apikey> in **Options → AI Engine**.
-- **OpenRouter** — paste a key from <https://openrouter.ai/keys> (OAuth sign-in is web-only).
+- **Gemini** — paste a key from <https://aistudio.google.com/apikey> in **Options → AI Engine & Model Selection**.
+- **OpenRouter** — paste a key from <https://openrouter.ai/keys> (defaults to `openrouter/free`, or pick any model from the catalog).
 
-Keys are kept in the app's private storage (never in the JSON backup or exports) and sent only to the provider you pick. Like the rest of the app's data, they can be included in Android's encrypted device backup if you have it enabled (`android:allowBackup="true"`).
+Keys are kept in the app's private storage (never in JSON backups, Markdown exports, or **Copy Diagnostics**) and sent only to the provider you pick. Like the rest of the app's data, they can be included in Android's encrypted device backup if you have it enabled (`android:allowBackup="true"`).
 In the app, Markdown/JSON exports open the Android share sheet so you can save them to Files or Drive, and the back button closes the topmost dialog.
 
 ### Build the APK
@@ -230,4 +238,4 @@ To iterate in Android Studio instead: `npm run android:sync`, then open `android
 ### Install on a Phone
 
 Copy `apk/neural-deck-<version>-debug.apk` to the phone and open it (allow "Install unknown apps" for your file manager when prompted), or with USB debugging on: `adb install -r apk/neural-deck-<version>-debug.apk`.
-Updates must be signed with the same key: debug builds use this machine's `~/.android/debug.keystore`, so always build updates on the same machine. Installing a build signed with a different key requires uninstalling first, which **erases all sessions** — and there is no backup *import* yet, so an exported JSON backup is a readable copy, not a restore point.
+Updates must be signed with the same key: debug builds use this machine's `~/.android/debug.keystore`, so always build updates on the same machine. Installing a build signed with a different key requires uninstalling first, which clears local app storage — export a JSON backup first via **Options → Local Data Backup & Restore** (**Save JSON** on Android, **Download JSON** on web), then restore it afterward with **Import JSON** using **Merge (Safe)** (keeps existing sessions, tuning, and theme while adding/updating newer matching IDs) or **Replace All** (restores sessions, custom skills, tuning, and theme; API keys are never included and must be re-entered after a clean reinstall).
