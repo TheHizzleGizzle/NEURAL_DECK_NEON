@@ -8,7 +8,7 @@
     "build": "vite build",
     "preview": "vite preview",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/utils/treeUtils.test.ts src/ai/aiClient.test.ts src/utils/backupUtils.test.ts src/utils/staticAssets.test.ts",
+    "test": "tsx --test src/utils/treeUtils.test.ts src/ai/aiClient.test.ts src/utils/backupUtils.test.ts src/utils/staticAssets.test.ts src/ai/directProviders.test.ts",
     "android:sync": "vite build && cap sync android",
     "android:apk": "pwsh -NoProfile -File scripts/build-apk.ps1"
   },

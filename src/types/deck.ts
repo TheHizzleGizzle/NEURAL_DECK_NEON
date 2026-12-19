@@ -96,12 +96,13 @@ export interface OpenRouterModelInfo {
   id: string;
   name: string;
   contextLength?: number;
+  isFree?: boolean;
 }
 
 /**
- * User-supplied provider API keys. Only used by the native app, which has no
- * server to hold keys. Stored in app-private storage in their own slot and
- * never written into the JSON backup export.
+ * User-supplied provider API keys for direct BYOK calls across both Web PWA
+ * and Android APK. Stored in app-private storage in their own slot and never
+ * written into the JSON backup export.
  */
 export interface ProviderKeys {
   geminiApiKey: string;
