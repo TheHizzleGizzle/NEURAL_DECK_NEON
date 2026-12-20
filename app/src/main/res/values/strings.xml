@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Neural Deck</string>
+    <string name="brand_full">NEURAL//DECK</string>
+    <string name="brand_short">N//D</string>
+    <string name="filter_all">All</string>
+    <string name="filter_starred">Starred</string>
+    <string name="filter_roots">Roots</string>
+    <string name="search_placeholder">Search ideas or tags…</string>
+    <string name="add_idea">Add Idea</string>
+    <string name="spark_ideas">Spark Ideas</string>
+    <string name="sharpen_seed">Sharpen Seed</string>
+    <string name="sharpening_seed">Sharpening…</string>
+    <string name="seed_placeholder">Enter a raw idea, problem, or "what-if" seed…</string>
+    <string name="deck_ready_title">Deck ready for a seed</string>
+    <string name="deck_ready_body">Type a concept below and tap Spark Ideas, or tap Add Idea above to write your own starting card.</string>
+    <string name="no_matching_title">No matching ideas</string>
+    <string name="no_matching_body">Try clearing your search or tag filter to see all ideas in this session.</string>
+    <string name="reset_filters">Reset Filters</string>
+    <string name="tab_shortlist">Shortlist</string>
+    <string name="tab_graveyard">Grave</string>
+    <string name="tab_context">Context</string>
+    <string name="options_title">Options</string>
+    <string name="export_markdown">Export</string>
+    <string name="add_key_cta">Add Key</string>
+    <string name="cancel">Cancel</string>
+    <string name="done">Done</string>
+    <string name="close">Close</string>
+    <string name="save">Save</string>
+    <string name="create">Create</string>
+    <string name="undo">Undo</string>
+</resources>

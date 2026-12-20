@@ -1,6 +1,6 @@
 {
-  "name": "Remix Neural-Deck3000",
-  "description": "Imported from GitHub: TheHizzleGizzle/Neural-Deck3000",
+  "name": "Neural Deck",
+  "description": "Pixel-art cyber deck app for AI-assisted brainstorming with branching idea cards, creative skill cartridges, splice mashups, convergence briefs, and an anti-pattern graveyard.",
   "requestFramePermissions": [],
   "majorCapabilities": [
     "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
